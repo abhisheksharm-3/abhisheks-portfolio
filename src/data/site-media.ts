@@ -71,30 +71,6 @@ export const SITE_MEDIA = media({
     width: 320,
     height: 320,
   },
-  notFound: {
-    src: "/images/site/exhibit-glass.webp",
-    video: "/images/site/exhibit-glass.mp4",
-    alt: "glass shapes glowing and shifting colour in a mirrored room",
-    width: 1280,
-    height: 500,
-    caption: "a room of glass at an exhibit, mumbai · oct 2026",
-  },
-  error: {
-    src: "/images/site/sea-boat.webp",
-    video: "/images/site/sea-boat.mp4",
-    alt: "one small boat on a flat gold sea under a hazy sun",
-    width: 960,
-    height: 540,
-    caption: "a boat off nariman point · oct 2026",
-  },
-  loading: {
-    src: "/images/site/dharamshala-lights.webp",
-    video: "/images/site/dharamshala-lights.mp4",
-    alt: "the lights of dharamshala spread across the hills at night",
-    width: 1920,
-    height: 620,
-    caption: "dharamshala after dark · nov 2026",
-  },
 });
 
 /** The four photos under "off the clock" on the home page, each leading to the about page. */

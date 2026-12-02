@@ -6,11 +6,13 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Suspense } from "react";
 import { CONTACT_INFO } from "@/data/contact";
+import { FOOTER_PRINTS, PRINTS_SOURCE_URL } from "@/data/prints";
 import { projects } from "@/data/projects";
 import { useListening } from "@/hooks/useListening";
 import { toListenedWhen } from "@/lib/listened-when";
 import type { FooterLatelyRowPropsType } from "@/lib/types/components";
 import { FooterDateline } from "./FooterDateline";
+import { PagePostcard, Postcard } from "./FooterPostcard";
 import { FooterSignature } from "./FooterSignature";
 import { useLatestPost } from "./LatestPostContext";
 
@@ -182,63 +184,89 @@ const Postscript = () => (
   </div>
 );
 
-export const Footer = () => (
-  <footer className="relative z-10 border-t border-primary/10">
-    <div className="mx-auto max-w-[2000px] px-6 pt-20 pb-7 sm:px-8 sm:pt-24 lg:px-24 2xl:px-40">
-      <div className="grid grid-cols-1 gap-14 md:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] md:gap-16 lg:gap-24">
-        <div className="flex min-w-0 flex-col">
-          <Suspense fallback={GENERIC_SIGN_OFF}>
-            <SignOff />
-          </Suspense>
-          <p className="mt-5 ml-0.5 font-serif text-xl italic text-foreground/60">yours,</p>
+const LINK_HOVER_CLASS = "transition-colors duration-200 hover:text-foreground";
 
-          <div className="relative mt-2 md:mt-auto md:pt-2">
-            <FooterSignature />
-            <div className="relative -mt-3.5 h-px bg-foreground/10">
-              <span
-                aria-hidden="true"
-                className="absolute bottom-1.5 left-0 font-mono text-[13px] text-foreground/40"
-              >
-                ×
-              </span>
-            </div>
-            <FooterDateline />
-          </div>
-        </div>
-
-        <div className="flex min-w-0 flex-col justify-between gap-12 md:pt-2.5">
-          <Lately />
-          <Postscript />
-        </div>
-      </div>
-
-      <div className="mt-18 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 border-t border-foreground/10 pt-5 font-mono text-[11px] tracking-[0.02em] text-foreground/60">
-        <span>© {process.env.NEXT_PUBLIC_BUILD_YEAR} abhishek sharma</span>
-        <span className="order-3 w-full md:order-none md:w-auto">
-          set in basteleur, space grotesk &amp; geist mono ·{" "}
-          <a
-            href="https://old.abhisheksan.com"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="transition-colors duration-200 hover:text-foreground"
-          >
-            the old portfolio ↗
-          </a>
+const Colophon = () => (
+  <div className="mt-16 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 border-t border-foreground/15 pt-5 font-mono text-[11px] tracking-[0.02em] text-foreground/60">
+    <span>© {process.env.NEXT_PUBLIC_BUILD_YEAR} abhishek sharma</span>
+    <span className="order-3 w-full md:order-none md:w-auto">
+      set in basteleur, space grotesk &amp; geist mono ·{" "}
+      <a
+        href={PRINTS_SOURCE_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={LINK_HOVER_CLASS}
+      >
+        prints from dev&apos;s space ↗
+      </a>{" "}
+      ·{" "}
+      <a
+        href="https://old.abhisheksan.com"
+        target="_blank"
+        rel="noopener noreferrer"
+        className={LINK_HOVER_CLASS}
+      >
+        the old portfolio ↗
+      </a>
+    </span>
+    <span>
+      <span className="mr-5">18.52° n, 73.86° e</span>
+      <button
+        type="button"
+        onClick={scrollToTop}
+        className={`group cursor-pointer ${LINK_HOVER_CLASS}`}
+      >
+        back to the top{" "}
+        <span className="inline-block transition-transform duration-200 group-hover:-translate-y-0.5">
+          ↑
         </span>
-        <span>
-          <span className="mr-5">18.52° n, 73.86° e</span>
-          <button
-            type="button"
-            onClick={scrollToTop}
-            className="group cursor-pointer transition-colors duration-200 hover:text-foreground"
+      </button>
+    </span>
+  </div>
+);
+
+/** The closing of the letter, written on the postcard: sign-off, signature, postmark, colophon. */
+const Closing = () => (
+  <>
+    <div className="md:w-7/12">
+      <Suspense fallback={GENERIC_SIGN_OFF}>
+        <SignOff />
+      </Suspense>
+      <p className="mt-5 ml-0.5 font-serif text-xl italic text-foreground/60">yours,</p>
+      <div className="relative mt-2">
+        <FooterSignature />
+        <div className="relative -mt-3.5 h-px bg-foreground/15">
+          <span
+            aria-hidden="true"
+            className="absolute bottom-1.5 left-0 font-mono text-[13px] text-foreground/40"
           >
-            back to the top{" "}
-            <span className="inline-block transition-transform duration-200 group-hover:-translate-y-0.5">
-              ↑
-            </span>
-          </button>
-        </span>
+            ×
+          </span>
+        </div>
+        <FooterDateline />
       </div>
     </div>
+    <Colophon />
+  </>
+);
+
+/** The footer as the end of a letter: what's new and a p.s. on the page, then the closing on a postcard. */
+export const Footer = () => (
+  <footer className="relative z-10 border-t border-primary/10">
+    <div className="relative z-10 mx-auto grid max-w-[2000px] grid-cols-1 gap-14 px-6 pt-20 sm:px-8 sm:pt-24 md:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] md:gap-16 lg:gap-24 lg:px-24 2xl:px-40">
+      <Lately />
+      <Postscript />
+    </div>
+    <Suspense
+      fallback={
+        <Postcard print={FOOTER_PRINTS[0]}>
+          <Closing />
+        </Postcard>
+      }
+    >
+      <PagePostcard>
+        <Closing />
+      </PagePostcard>
+    </Suspense>
   </footer>
 );
