@@ -3,7 +3,7 @@
 import { RotateCw } from "lucide-react";
 import { useEffect } from "react";
 import { StateLink, StatePage } from "@/components/shared/StatePage";
-import { SITE_MEDIA } from "@/data/site-media";
+import { ERROR_PRINT } from "@/data/prints";
 import { PRIMARY_BUTTON, SECONDARY_BUTTON } from "@/lib/ui/button-classes";
 
 interface ErrorPropsType {
@@ -11,7 +11,7 @@ interface ErrorPropsType {
   reset: () => void;
 }
 
-/** Client-side error boundary: the title over a clip of one boat on a still sea, then a retry. */
+/** Client-side error boundary: the title over a print of one boat on the ganga at dusk, then a retry. */
 const ErrorBoundary = ({ error, reset }: ErrorPropsType) => {
   useEffect(() => {
     console.error("Error boundary caught:", error);
@@ -22,7 +22,7 @@ const ErrorBoundary = ({ error, reset }: ErrorPropsType) => {
       body="something on this page threw. retrying usually clears it; if it doesn't, the fault is mine and i'd like to hear about it."
       eyebrow="error"
       title="something broke on my side."
-      media={SITE_MEDIA.error}
+      media={ERROR_PRINT}
     >
       <div className="flex flex-wrap items-center gap-3">
         <button type="button" onClick={reset} className={PRIMARY_BUTTON}>
