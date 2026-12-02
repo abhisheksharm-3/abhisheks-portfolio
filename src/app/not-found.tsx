@@ -2,7 +2,7 @@ import Link from "next/link";
 import { Suspense } from "react";
 import { PathSuggestion } from "@/components/shared/PathSuggestion";
 import { StatePage } from "@/components/shared/StatePage";
-import { SITE_MEDIA } from "@/data/site-media";
+import { NOT_FOUND_PRINT } from "@/data/prints";
 
 const LINKS = [
   { href: "/", label: "home" },
@@ -15,12 +15,12 @@ export const metadata = {
   title: "Not found | Abhishek Sharma",
 };
 
-/** 404: the title over a clip from the exhibit's glass room, then the typo correction and the pages that still work. */
+/** 404: the title over a print of a root bridge lost in the forest, then the typo correction and the pages that still work. */
 const NotFound = () => (
   <StatePage
     eyebrow="404"
     title="this page is lost in here somewhere."
-    media={SITE_MEDIA.notFound}
+    media={NOT_FOUND_PRINT}
     overlay={
       <Suspense fallback={null}>
         <PathSuggestion onMedia />
