@@ -1,0 +1,194 @@
+---
+title: "the 11.85 mb bundle cloudfront refused to compress"
+subhead: "a slow production app had two causes: a database buckling under polling, and a main bundle too big for cloudfront to compress. what fixed each, and how."
+date: "2026-12-03"
+keywords:
+  - "cloudfront not compressing javascript over 10 mb"
+  - "amplify main bundle served without gzip"
+  - "react lazy routes reload stale chunk after deploy"
+  - "supabase edge function region latency"
+  - "polling load postgres out of memory restart"
+  - "measure web app performance before optimizing"
+tags: ["frontend", "performance", "infrastructure"]
+readingTime: 13
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "why is cloudfront not compressing my javascript bundle?"
+    answer: "CloudFront only compresses objects between 1,000 bytes and 10,000,000 bytes, and only when the viewer sends an Accept-Encoding header and the content type is on its compressible list. A file above 10 MB is served exactly as stored, with no content-encoding header, and nothing in the console warns you. Check the response headers of your main chunk in the network tab. If content-encoding is missing and the file is over 10 MB, the size limit is the cause, and the fix is to make the file smaller, not to change a setting."
+  - question: "how do i stop a react lazy route from breaking after a new deploy?"
+    answer: "Hosts like Amplify delete the previous build's hashed chunks on every deploy, so a tab opened before the deploy asks for a chunk that no longer exists and gets a 404 HTML page. React.lazy caches that rejection, so the route stays broken until a full reload. Wrap the dynamic import so a chunk-load error reloads the page once, and guard the reload with a timestamp in sessionStorage so a chunk that is genuinely missing on the new build shows the error boundary instead of looping."
+  - question: "does running supabase edge functions in the database region make them faster?"
+    answer: "It did for functions that make several database queries. A function runs nearest the caller by default, so a caller in India got a function in Mumbai that crossed to a database in California once per query. Pinning the function to the database's region with the forceFunctionRegion query parameter moved that distance to a single hop from the browser. On production, one function's median went from 2,488 ms to 905 ms over 8 alternating calls. A function that makes one query gains little, because the crossing happens once either way."
+  - question: "how can polling take down a postgres database?"
+    answer: "Each poll is a query, and its cost multiplies by open tabs, poll frequency and whatever the query does per row. In our case a comment-summary function checked row-level access for every comment it returned, a board dialog polled every 10 seconds, and hidden tabs kept polling. Together that pushed a production database into out-of-memory restarts. The fix was to make each poll cheap and rare: check access once per request, re-read only when a change fingerprint moves, poll every 30 seconds, and stop polling in hidden tabs."
+  - question: "what should i measure before optimizing a slow web app?"
+    answer: "Measure where the time goes before changing anything: the size and content-encoding of the main bundle, how many requests a page makes and which ones block first paint, and what the database spends its time on. On the database side, a read-only baseline that runs EXPLAIN ANALYZE on the hot queries gives you numbers to diff after a change. Then check that every speedup returns the same answer as before, because a faster query that changes its output is a bug, not an optimization."
+toc:
+  - { id: "two-causes-not-one", label: "two causes, not one", depth: 2 }
+  - { id: "why-cloudfront-sent-the-main-bundle-raw", label: "why cloudfront sent the main bundle raw", depth: 2 }
+  - { id: "what-was-actually-in-1185-mb", label: "what was actually in 11.85 mb", depth: 2 }
+  - { id: "lazy-routes-that-survive-a-deploy", label: "lazy routes that survive a deploy", depth: 2 }
+  - { id: "libraries-that-load-on-first-use", label: "libraries that load on first use", depth: 2 }
+  - { id: "every-page-waited-on-an-invoice-it-never-showed", label: "every page waited on an invoice", depth: 2 }
+  - { id: "distance-is-latency", label: "distance is latency", depth: 2 }
+  - { id: "when-polling-took-production-down", label: "when polling took production down", depth: 2 }
+  - { id: "prove-it-before-claiming-it", label: "prove it before claiming it", depth: 2 }
+  - { id: "what-i-would-change", label: "what i would change", depth: 2 }
+  - { id: "frequently-asked-questions", label: "frequently asked questions", depth: 2 }
+relatedPosts:
+  - slug: "one-boolean-zeroed-a-teams-token-pool"
+    title: "the over-broad boolean that zeroed a token pool"
+    readingTime: 8
+    date: "2026-07-03"
+  - slug: "stripe-pause-release-schedule-before-trial"
+    title: "stripe pause: release the schedule before the trial"
+    readingTime: 11
+    date: "2026-08-26"
+---
+
+The main JavaScript file of the app was 11,851,840 bytes, and CloudFront only compresses files up to 10 MB. So every visitor downloaded the whole thing raw, and because each release gave it a new hash with `max-age=0`, they downloaded it again after every deploy. Splitting routes and deferring five libraries took it to 3.02 MB, 918 KB gzipped, served brotli. On dev, the download went from 1,226 ms to 381 ms.
+
+That was half the story. The other half was a production database running out of memory because of how often the app asked it questions. Most of the time I saved came from removing work, not from making work faster.
+
+A note on numbers before the detail: the bundle and page-speed fixes were merged but not yet in production as of 3 December 2026. Every figure below says whether it was measured on dev or on production.
+
+## two causes, not one
+
+The app was slow for two separate reasons, and fixing either one alone would not have made it feel fast. The first was the client: one bundle carried every page of the product, so every visit paid for screens the visitor would never open. The second was the server: polling and per-row access checks loaded the database until it stalled.
+
+They showed up as the same complaint. A user on a slow day saw a spinner either way, whether the browser was still parsing 11 MB or the database was swapping. That is why the first thing I asked for, when the slowness was reported, was a specific slow link. A general "the site is slow" cannot tell you which of the two you are looking at.
+
+## why cloudfront sent the main bundle raw
+
+CloudFront compresses an object only when it is between 1,000 and 10,000,000 bytes. The deployed `assets/index-*.js` was 11.85 MB, so it came back with no `content-encoding` header on both dev and production. Gzipped, it would have been 3.0 MB. Brotli would have made it 2.1 MB.
+
+Nothing warns you about this. Amplify deploys, CloudFront serves, the file arrives, and the only sign is a missing response header and a slow first load. You find it by opening the network tab and reading the headers of the largest file:
+
+```bash
+curl -sI -H 'Accept-Encoding: br, gzip' https://<your-app>/assets/index-<hash>.js \
+  | grep -iE 'content-length|content-encoding'
+```
+
+If `content-encoding` is missing and the length is over 10,000,000, no setting fixes it. The file has to get smaller.
+
+## what was actually in 11.85 mb
+
+The source map said the part of the app most users actually work in was 0.30 MB. npm packages were 4.87 MB, and older and admin-only pages were about 3.2 MB. The bundle was large because every route file imported every page eagerly, so a person who only ever opened the board still downloaded the admin console, the export tools and the animation runtime.
+
+I read this from a local production build, which itself needed more memory than Node gives by default. The plain `npx vite build` ran out of heap, so I built with `node --max-old-space-size=6144 node_modules/vite/bin/vite.js build` and ran `source-map-explorer` on the main chunk.
+
+## lazy routes that survive a deploy
+
+The first change moved every page outside the main working area behind `React.lazy`, so its code loads on first visit. That took the main file from 11.85 MB to 6.29 MB, and to 5.27 MB (1.45 MB gzipped) once the video editor and the kanban view also loaded on demand. Two pages stayed eager on purpose, because almost every session opens them and they were small: 20 KB and 80 KB.
+
+```tsx
+export const lazyPage = (
+  load: () => Promise<{ default: ComponentType<RoutedProps> }>
+): ComponentType<RoutedProps> => {
+  const Page = lazy(importWithReload(load));
+  const LazyPage = ({ children }: RoutedProps): ReactElement => (
+    <Suspense
+      fallback={
+        <div className="flex h-dvh items-center justify-center">
+          <Loading size="lg" />
+        </div>
+      }
+    >
+      <Page>{children}</Page>
+    </Suspense>
+  );
+  return LazyPage;
+};
+```
+
+The part that matters is `importWithReload`. Amplify deletes the previous build's hashed chunks on every deploy. A tab opened before the deploy asks for a chunk that no longer exists, gets a 404 HTML page, and `React.lazy` caches that failure, so the route never recovers. The wrapper catches a chunk-load error and reloads the tab once. A sessionStorage timestamp guards the reload, so a second failure within 10 seconds is treated as real and shown by the error boundary instead of looping.
+
+Lazy routes without this guard trade a slow first load for a broken page after every release. That trade is worse than the one you started with.
+
+## libraries that load on first use
+
+Of the remaining 5.27 MB, 3.4 MB was npm, and four libraries were only needed by a few actions. The second change loaded each of them on first use:
+
+- `docx` and `jszip`, 391 KB and 105 KB, only for document export
+- `lottie-react`, 328 KB, only for a few animations
+- Sentry Replay, 150 KB, added with `addIntegration` after the page loads
+- `mixpanel-browser`, 521 KB, in its own chunk
+
+Analytics is the interesting one, because the rest of the app calls it from everywhere and cannot wait for it. The wrapper queues calls made before the SDK arrives and replays them in order once it starts:
+
+```typescript
+/** Calls made before the SDK loaded, replayed in the order they were made. */
+const pending: Array<(sdk: OverridedMixpanel) => void> = [];
+
+const start = (sdk: OverridedMixpanel): void => {
+  sdk.init(token || "", { /* same options as before */ });
+  started = sdk;
+  pending.splice(0).forEach((call) => {
+    try {
+      call(sdk);
+    } catch (error) {
+      console.error("Mixpanel replay failed:", error);
+    }
+  });
+};
+
+import("mixpanel-browser").then(({ default: sdk }) => start(sdk));
+```
+
+Both trade-offs went into the pull request in plain words: Replay misses about the first second of a session, and early analytics events arrive late but in order. That took the main file to 3.02 MB, 918 KB gzipped, a 75% cut. On dev, DOMContentLoaded went from 1,845 ms to 872 ms on a first visit, and to 234 ms on a repeat visit.
+
+## every page waited on an invoice it never showed
+
+The board's slow settle came from one Stripe call that only the billing page needed. A subscription hook used by 27 components finished by fetching the latest invoice PDF link, a Stripe round trip of 2 to 2.7 seconds. Every component that only wanted to know the user's plan waited for it. On production, the board took 2.3 seconds to first paint and 6.9 seconds to settle.
+
+The fix was to remove work, not to speed it up. The invoice call moved to the billing page, the hook's seven independent reads ran in parallel instead of in series, and a token-balance check that ran two or three times per page load stopped running at all. A related function that made about 12 serial Stripe and database calls, 3.2 seconds on dev, got the same treatment, and I compared its responses for 15 accounts to confirm they were identical before and after.
+
+On dev, the board now finishes loading in 0.97 seconds. Billing went from 38 calls in about 3.8 seconds to 3 calls in 2.0 seconds. I also tried switching the Stripe import to `npm:stripe` in the edge function, measured no gain, and reverted it.
+
+## distance is latency
+
+The production database is in California, and most callers are in India, so each database query an edge function made crossed the world. A function runs nearest the caller by default. That meant a function in Mumbai, and a trip to `us-west-1` for every query it ran.
+
+Pinning functions to the database's region moves that distance to one hop from the browser. Supabase supports it with a `forceFunctionRegion` query parameter. The `x-region` header does the same job, but CORS rejects it from the browser, so the app adds the parameter to every function URL:
+
+```typescript
+export const withFunctionRegion = (url: string, region: string = FUNCTIONS_REGION): string => {
+  if (!region || !url.includes(FUNCTIONS_PATH)) return url;
+  const parsed = new URL(url);
+  if (!parsed.searchParams.has(REGION_PARAM)) parsed.searchParams.set(REGION_PARAM, region);
+  return parsed.toString();
+};
+```
+
+On production, over 8 alternating calls to the same function, the median went from 2,488 ms to 905 ms. The region is an environment variable, empty on dev because the dev database is near its callers.
+
+The same distance argument applies to back-to-back requests from the browser. Each round trip costs about 250 ms from India. The board made up to four of them in sequence to decorate its cards, six with one filter on. I replaced them with one database function that returns all of it, validated with a schema on the client, and falling back to the separate reads if it fails. On dev, the create page went from 15 reads of the board table to 9.
+
+## when polling took production down
+
+Polling loaded the database until it ran out of memory and restarted, several times in one day after a release. In one 40-minute window, a comment-summary function used 451 seconds of database time, at a p95 of 2.5 seconds, and reads of the editing board rose from 172 calls to 2,964. Nothing in it was a single slow query. It was a moderate query, run far too often, by tabs that nobody was looking at.
+
+The hotfix made each poll cheap and rare:
+
+- The summary function checks access once per request instead of evaluating six row-level policies per comment. On dev, 200 requests went from 9.47 ms to 0.36 ms each.
+- A version fingerprint per thread lets pollers skip the full read when nothing changed.
+- The dialog polls every 30 seconds instead of every 10.
+- Counts reload at most once per 15 seconds, and never in a hidden tab.
+
+Average database memory fell by about 22% after the hotfix went live. Earlier work on the same database followed the same pattern: indexes on the hot paths took one card lookup on dev from 5.5 ms and 752 buffers to 0.1 ms and 2 buffers, and a response log that had grown to 100.6 MB was compacted to 123 kB.
+
+## prove it before claiming it
+
+Every change above came with a measurement before and after, and a check that the answer did not change. A faster query that returns different rows is a bug.
+
+For the database, I built a read-only baseline runner: it runs `EXPLAIN ANALYZE` on the hot queries for each kind of user, inside read-only transactions, and writes the results to a file a second run can diff against. That baseline is what found the card lookup costing 0.9 to 1.4 seconds on production in the first place. For rewritten queries, I compared old and new output with `EXCEPT` on real data. One analytics query went from 4.4 to 5.0 seconds down to about 80 ms on dev, and the `EXCEPT` came back empty both ways.
+
+The caveats are part of the result. The page timings are single samples on dev data, not production percentiles. A tab left open across a deploy has not been tested on the new chunks in production yet. I will know whether the bundle fix holds when the production main file reports `content-encoding: br`.
+
+## what i would change
+
+I would add a size budget for the main chunk to CI, failing the build well under 10 MB. The bundle did not cross the limit in one commit. It crossed it one eager import at a time, and nobody saw it because CloudFront failed silently. A number checked on every pull request would have caught the import that tipped it over, months before anyone felt it.
+
+I would also put a fetch timeout on the database client from the start. While the database stalled, requests hung until the 600-second cap, and the route guard showed a spinner that never ended. A slow page and a dead page look the same to a user. Only one of them should.

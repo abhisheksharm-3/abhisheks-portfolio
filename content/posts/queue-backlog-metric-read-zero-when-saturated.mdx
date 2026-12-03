@@ -1,0 +1,156 @@
+---
+title: "the backlog metric that read zero when the queue was full"
+subhead: "the queue was 6.25x short of demand and its backlog number said zero. it skipped every account already holding a job, so a full queue hid itself."
+date: "2026-12-03"
+keywords:
+  - "queue backlog metric reads zero when saturated"
+  - "postgres job queue capacity planning pg_cron"
+  - "oldest queued job age as queue lag metric"
+  - "for update skip locked multiple workers same tick"
+  - "supabase edge function worker throughput deadline"
+  - "job queue monitoring signal blind at saturation"
+tags: ["backend", "infrastructure"]
+readingTime: 9
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "why would a job queue backlog metric read zero when the queue is full?"
+    answer: "Because the metric was counted after a filter that removes anything with a job already in flight. My enqueuer skipped every account that still held a queued or claimed job, so it would not double-book one. The backlog number was then counted from what was left. When the queue saturates, every account holds a live job, everything is filtered out, and the leftover count is zero. The metric was blind in exactly the state it existed to report."
+  - question: "what is a better metric for job queue lag than a pending count?"
+    answer: "The age of the oldest job still waiting. A pending count can be capped by page sizes, filtered by eligibility rules, or reset by a deploy, and any of those can hide a growing backlog. The age of the oldest queued row only grows while the drain is behind and only falls when work actually completes. In Postgres it is one aggregate, now() minus the minimum scheduled time over rows whose status is queued, which no page limit or filter upstream can disguise."
+  - question: "how do you run several workers on the same postgres queue without double claiming?"
+    answer: "Claim rows with SELECT ... FOR UPDATE SKIP LOCKED inside the claim function. Each worker locks the rows it takes, and any concurrent worker skips locked rows instead of waiting on them, so two dispatches started in the same second take disjoint work. I also took DISTINCT ON (user_id), so one claim never holds two jobs for the same account, which keeps a per-account rate limit safe even with five workers running every tick."
+  - question: "why not just raise the batch size when a worker queue falls behind?"
+    answer: "Because the batch has to finish inside the invocation deadline. My worker had a 100 second budget, a job took about 14.4 seconds, and four concurrent lanes finish about 27 jobs in that window. Raising the claim limit past that only creates claimed jobs that time out. Five times 288 ticks at 20 jobs each reached 28,800 a day, where a bigger batch capped out at 7,776. More dispatches per tick raised throughput without touching the deadline."
+toc:
+  - { id: "why-the-backlog-number-said-zero", label: "why the backlog number said zero", depth: 2 }
+  - { id: "the-same-day-i-made-it-the-alarm", label: "the same day i made it the alarm", depth: 2 }
+  - { id: "how-short-the-queue-actually-was", label: "how short the queue actually was", depth: 2 }
+  - { id: "why-a-bigger-batch-could-not-fix-it", label: "why a bigger batch could not fix it", depth: 2 }
+  - { id: "ask-for-less-dispatch-more-often", label: "ask for less, dispatch more often", depth: 2 }
+  - { id: "the-number-that-cannot-hide", label: "the number that cannot hide", depth: 2 }
+  - { id: "what-i-would-change", label: "what i would change", depth: 2 }
+  - { id: "frequently-asked-questions", label: "frequently asked questions", depth: 2 }
+relatedPosts:
+  - slug: "canvas-lms-self-hosted-sqs-polling"
+    title: "canvas lms self-hosted: polling submissions without kinesis"
+    readingTime: 10
+    date: "2026-04-20"
+  - slug: "one-boolean-zeroed-a-teams-token-pool"
+    title: "the over-broad boolean that zeroed a token pool"
+    readingTime: 10
+    date: "2026-07-03"
+---
+
+The analytics queue I built could drain 5,760 jobs a day, and at the scale its spec names it needed 36,000. That is 6.25 times short. The number I had chosen as the backlog alarm reported 3,000 on an empty queue and 0 on a saturated one, with 4,000 accounts stuck behind live jobs. The signal went quiet at the exact moment it was needed.
+
+Both problems came out of an audit I ran on my own work on 9 September 2026, before the feature reached real load. The queue is a Postgres table drained by a Supabase edge function on a `pg_cron` schedule. It pulls social post analytics for advisors on a client's content platform: one account read, discovery walks to find new posts, and re-reads of posts it already holds.
+
+## why the backlog number said zero
+
+The backlog count was taken after a filter that removes every account with a job already in flight. The enqueuer refuses to schedule a second discovery job for an account that still has one queued or claimed, which is correct. Then it counts what it could not fit on its page from the same filtered set.
+
+Here is the relevant part of `enqueue_discovery_jobs`:
+
+```sql
+due_all AS (
+  SELECT s.* FROM scored s
+  WHERE NOT s.has_live AND NOT s.failing
+    AND (s.empty_runs < v_runs
+      OR s.last_run IS NULL
+      OR s.last_run < now() - make_interval(hours => v_hours))
+),
+-- ...
+SELECT (SELECT count(*) FROM inserted),
+       -- ...
+       (SELECT count(*) FROM scored s WHERE s.has_live),
+       (SELECT greatest(count(*) - v_limit, 0) FROM due_all)
+  INTO v_enqueued, v_deferred, v_blocked, v_backlog;
+```
+
+`due_unpaged` is that last value: how much of `due_all` overflowed the page. `due_all` starts with `NOT s.has_live`. When the queue is saturated, every account holds a live job, `due_all` is empty, and `due_unpaged` is zero. Measured at 800 advisors: an empty queue reported `due_unpaged` 3,000, a saturated one reported 0 with `blocked_live` 4,000.
+
+The information was in the output the whole time. `blocked_live` climbed to 4,000. But nobody alerts on a column whose job is to explain why the main number is low.
+
+## the same day i made it the alarm
+
+Earlier that same day I had written the migration that named `due_unpaged` as the signal to watch. It turned the worker's batch size into a config value and said, in its own comment, that a `due_unpaged` persistently above zero means the queue is filling faster than the worker drains it, and that this is the number to raise.
+
+That comment is reasonable for a queue that is merely behind. It is wrong for a queue that is full, and a full queue is the case an alarm exists for. The bug is not in the arithmetic. It is in counting a symptom from a set that the symptom empties.
+
+The general shape is worth naming: **any backlog count derived from rows that exclude in-flight work goes blind at saturation.** Eligibility filters, page limits, dedupe rules and "skip if already running" guards all remove exactly the work a saturated queue is made of.
+
+## how short the queue actually was
+
+At the scale in the product spec, 800 advisors on five platforms, the queue had 4,000 account-platform pairs. Each fully active pair costs about 9 jobs a day: one account read, four discovery runs and four post re-reads at the six-hour tier. Capacity was one worker invocation per five-minute tick claiming 20 jobs.
+
+```
+capacity   288 ticks/day x 20 jobs claimed   =  5,760 jobs/day
+demand     4,000 pairs x 9 jobs              = 36,000 jobs/day
+```
+
+In steady state a post refresh would land every 50 hours against a documented six. Break-even was 640 pairs, about 128 advisors. The feature would have looked fine in every demo and degraded quietly as real accounts connected, with the alarm reading zero the whole way down.
+
+## why a bigger batch could not fix it
+
+The obvious knob was the claim limit, and it cannot reach the target. The worker runs inside an edge function with a 100 second budget. I sized it at 14.4 seconds a job, measured on a real discovery walk over 88 posts, and at that rate four concurrent lanes finish about 27 jobs before the deadline.
+
+So the ceiling on batch size was 27 jobs times 288 ticks, which is 7,776 a day. Still well under demand. Raising the limit past 27 only produces claimed jobs that time out and get retried, which costs provider rate budget for nothing.
+
+## ask for less, dispatch more often
+
+Two changes closed it without changing the shape of the pipeline. The first asked for less work. Discovery exists to find posts we do not already hold, and an advisor publishes a few times a week, so four walks a day re-read an unchanged catalogue. Discovery accounted for 16,000 of the 36,000 daily jobs. It moved to one walk a day:
+
+```sql
+PERFORM cron.schedule(
+  'analytics-enqueue-discovery', '17 4 * * *',
+  $cron$SELECT public.enqueue_discovery_jobs(500)$cron$
+);
+```
+
+The second multiplied invocations instead of batch size. Five cron jobs now post to the same worker every five minutes, each with its own dispatch number:
+
+```sql
+FOR v_i IN 1 .. 5 LOOP
+  PERFORM cron.schedule(
+    'analytics-sync-worker-' || v_i, '*/5 * * * *',
+    format($cron$SELECT net.http_post(
+        url := (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = 'supabase_url')
+               || '/functions/v1/analytics-sync-worker',
+        -- headers omitted
+        body := jsonb_build_object('dispatch', %s))$cron$, v_i)
+  );
+END LOOP;
+```
+
+Five workers on one table is safe because the claim function already took `DISTINCT ON (user_id)` rows `FOR UPDATE SKIP LOCKED`. Concurrent dispatches skip each other's locked rows and take disjoint work, and no advisor is claimed twice in one pass, so the provider's per-profile rate limit is untouched. Capacity went to 288 ticks times 5 dispatches times 20 jobs, 28,800 a day, against a demand of 24,000 once discovery was daily. The migration asserts its own result and refuses to finish if there are not exactly five worker schedules.
+
+## the number that cannot hide
+
+The replacement signal is the age of the oldest job still waiting. It only grows while the drain is behind, and no page limit or eligibility filter upstream can shrink it:
+
+```sql
+CREATE OR REPLACE FUNCTION public.analytics_queue_lag()
+RETURNS TABLE (queued integer, oldest_queued_at timestamptz, lag interval, claimed integer)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+  SELECT count(*) FILTER (WHERE status = 'queued')::integer,
+         min(scheduled_for) FILTER (WHERE status = 'queued'),
+         now() - min(scheduled_for) FILTER (WHERE status = 'queued'),
+         count(*) FILTER (WHERE status = 'claimed')::integer
+  FROM public.analytics_sync_job;
+$$;
+```
+
+I put the reason in the function's own comment, so the next person reading the schema finds it without the pull request: alert on this, not on `due_unpaged`, because that one reads zero exactly when the queue is saturated. The internal admin analytics view reads it as its queue lag figure.
+
+## what i would change
+
+I would test every health signal at saturation, not just at idle and at normal load. The harness that caught this was the one that filled the queue on purpose. A metric that has never been read while the system is failing has not been tested.
+
+I would also stop treating the margin as solved. 28,800 against 24,000 is about 20 percent headroom, and it rests on a 14.4 second job time that depends on a third-party API's afternoon latency. The lag function makes a slide visible, but this setup is one I sized for the spec's 800 advisors and have not run at that load in production. The next step is an alert threshold on `lag`, set against the six-hour freshness the product promises, rather than a dashboard someone has to remember to open.
+

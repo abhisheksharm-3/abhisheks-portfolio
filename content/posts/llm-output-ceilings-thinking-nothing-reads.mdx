@@ -1,0 +1,151 @@
+---
+title: "the judge that thought 12,800 tokens to write one line"
+subhead: "three model calls had output ceilings copied from the step beside them. one bought 12,800 tokens of thinking to emit a single line. size each to what you read."
+date: "2026-12-03"
+keywords:
+  - "llm max_tokens ceiling reasoning effort budget"
+  - "anthropic effort high share of max_tokens thinking"
+  - "gemini thinking tokens count against max_tokens"
+  - "reduce llm output token cost multi step pipeline"
+  - "openrouter web search annotations discard prose"
+  - "llm output cap truncated json length finish reason"
+tags: ["ai", "backend"]
+readingTime: 9
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "does max_tokens limit thinking tokens as well as the answer?"
+    answer: "On the models I measured, yes. Reasoning is billed as output and comes out of the same max_tokens ceiling as the visible answer. A Gemini call with a 512 ceiling and low effort spent 410 tokens reasoning and 98 on its answer. When effort is named, the provider sizes the thinking budget as a share of max_tokens, so raising the ceiling on a step also raises how much thinking that step can buy, whether or not the answer needs any more room."
+  - question: "how much of max_tokens does effort high use for reasoning?"
+    answer: "In the pipeline I work on, the constants and tests treat effort as a share of the ceiling: high takes about four fifths, medium a half, and low a fifth, leaving the rest for the answer. That makes the ceiling the real control on thinking spend. A judge step at 16,000 with effort high could spend 12,800 tokens thinking and keep 3,200 for its answer, which was a single line. Cutting the ceiling to 6,000 kept the effort and bounded the thinking at 4,800."
+  - question: "how do i pick max_tokens for each llm call in a pipeline?"
+    answer: "Start from what your code reads back, not from the step next to it. If a parser only reads citation annotations, the prose around them is waste, so cap it just high enough that the model finishes rather than stopping mid-citation. If a step returns one JSON object, size it for that object plus any reasoning effort you asked for. Then write a test that checks each step's leftover room against the answer that step owes, because a single global floor hides steps whose answers are tiny."
+  - question: "what happens if max_tokens is set too low for structured output?"
+    answer: "The reply is cut off and the finish reason is length, which for JSON usually means an unparseable object. In one chat classifier I worked on, a 512 token default let a free text context field run past the ceiling, the truncated JSON failed to parse, and the fallback treated every such turn as plain chat, so regeneration requests were silently dropped. Raising that one step to 2,048 tokens and asking for a context of at most 150 words fixed it. Too low fails loudly only if you log the finish reason."
+toc:
+  - { id: "where-the-ceilings-came-from", label: "where the ceilings came from", depth: 2 }
+  - { id: "why-a-ceiling-is-a-thinking-budget", label: "why a ceiling is a thinking budget", depth: 2 }
+  - { id: "what-the-code-actually-read", label: "what the code actually read", depth: 2 }
+  - { id: "the-test-that-guarded-the-wrong-floor", label: "the test that guarded the wrong floor", depth: 2 }
+  - { id: "searches-that-waited-on-each-other", label: "searches that waited on each other", depth: 2 }
+  - { id: "the-other-direction-a-ceiling-too-low", label: "the other direction: a ceiling too low", depth: 2 }
+  - { id: "what-i-would-change", label: "what i would change", depth: 2 }
+  - { id: "frequently-asked-questions", label: "frequently asked questions", depth: 2 }
+relatedPosts:
+  - slug: "llm-router-openrouter-fallback-prompt-caching"
+    title: "one door for every llm call: fallbacks and caching"
+    readingTime: 8
+    date: "2026-05-20"
+  - slug: "validation-gate-scoring-pipeline-output"
+    title: "scoring an agent's own writing before it publishes"
+    readingTime: 11
+    date: "2026-05-13"
+---
+
+A judge step in a scriptwriting pipeline I work on ran with a 16,000 token ceiling and `effort="high"`. High effort takes about four fifths of the ceiling for reasoning, so the step could buy 12,800 tokens of thinking, billed as output on the most expensive model in the plan, to emit one line: `letter | margin | reason`. Two other steps had the same problem from the other side: they could write thousands of tokens of prose that the code threw away unread.
+
+None of the three ceilings was a decision. Each was the constant the step beside it used. One commit cut them to 1,024, 2,000 and 6,000 tokens, kept every effort setting, and rewrote the test that had been guarding the wrong floor.
+
+## where the ceilings came from
+
+The ceilings came from two named constants that each made sense for the step they were written for. The model plan is one mapping of step to model and ceiling, and the constants above it carry their reason in their docstrings:
+
+```python
+JUDGEMENT_TOKENS = 16_000
+"""A whole script read, reasoned over, and answered: every step that weighs rather than checks.
+
+At 8,192 with no effort asked for, a critic spent the budget thinking and returned `length`.
+"""
+
+DRAFT_SCRIPT_TOKENS = 8_000
+"""What the checking steps that read a whole draft are allowed, tidy among them."""
+```
+
+`JUDGEMENT_TOKENS` was right for a critic that reads a 2,100 word script and writes a review of it. It was wrong for a search call and wrong for a judge, and both had it. `DRAFT_SCRIPT_TOKENS` was right for a step that rewrites a draft and wrong for one that confirms a single claim. Copying a neighbour's ceiling is the easy move when you add a step, and nothing fails when you do it. The bill is the only place it shows.
+
+## why a ceiling is a thinking budget
+
+On the models in this plan, reasoning tokens come out of `max_tokens` and are billed as output. I measured it rather than trusting a review that said otherwise: a Gemini call with a 512 ceiling and low effort billed 410 reasoning tokens and 98 of answer. With effort named, the provider allocates thinking as a share of the ceiling, and the test suite encodes the shares the pipeline relies on:
+
+```python
+left_for_the_answer = {"low": 0.8, "medium": 0.5, "high": 0.2}
+```
+
+So at `effort="high"`, a 16,000 ceiling is a 12,800 token thinking budget with 3,200 left over. Effort says how hard to think. The ceiling says how much that thinking may cost. Raising a ceiling "for safety" on a high effort step raises the price of every call, even when the answer is one line long.
+
+## what the code actually read
+
+The fix started from the parser, not the prompt. For each step I read what the code does with the reply and sized the ceiling to that.
+
+Search runs inside a model turn through OpenRouter's web plugin. The model writes a cited answer, and the adapter reads only the citations off the message:
+
+```python
+def _annotations(payload: dict[str, Any]) -> list[Any]:
+    """Where the citations live, reached through `mapping` so a missing level is an empty one."""
+    choices = payload.get("choices")
+    first = choices[0] if isinstance(choices, list) and choices else {}
+    annotations = mapping(mapping(first).get("message")).get("annotations")
+    return annotations if isinstance(annotations, list) else []
+```
+
+The prose is never read. Search ran at 16,000 to write a fully cited essay, about 15 times a run, each generating on the critical path. It now runs at 1,024, wide enough only that the model finishes rather than stopping mid-citation.
+
+The deepen step confirms or contradicts one statement and reads `landscape.claims[0]`, discarding the rest. It ran at 8,000 and now runs at 2,000, up to 12 times a run. The judge weighs three drafts and returns one line, so it went from 16,000 to 6,000 with effort still high. The new constants name the answer they bound:
+
+```python
+DISCARDED_PROSE_TOKENS = 1_024
+ONE_CLAIM_TOKENS = 2_000
+A_WINNER_AND_A_MARGIN = 6_000
+"""Three drafts weighed to produce one line of `letter | margin | reason`. Effort stays high
+because the choosing is the judgement; the ceiling bounds what that thinking is billed at."""
+```
+
+Effort stayed high on purpose. Choosing between three drafts is the judgement the step exists for, so I did not want less thinking. I wanted the thinking bounded at 4,800 tokens instead of 12,800.
+
+## the test that guarded the wrong floor
+
+There was a test meant to stop exactly this kind of mistake, and it pointed the wrong way. It asserted that every step with a named effort keeps at least 3,000 tokens for its answer after thinking, because a script is about 2,800 tokens. That is true for the steps that rewrite or review a whole script. It was never true for the judge, and the test forced the judge's ceiling up to satisfy a floor its answer does not need.
+
+The rewrite checks each step's room against the answer that step owes:
+
+```python
+left_for_the_answer = {"low": 0.8, "medium": 0.5, "high": 0.2}
+short = {"judge": 200}
+for node, choice in DEFAULT_CHOICES.items():
+    if not choice.effort:
+        continue
+    room = choice.max_output_tokens * left_for_the_answer[choice.effort]
+    owed = short.get(node.value, A_SCRIPT_TOKENS)
+    assert room >= owed, f"{node.value} leaves {room} for an answer of {owed}"
+```
+
+A global floor is a ceiling raiser in disguise. If one step's answer is a line and the rest are scripts, the floor has to say so, or it pushes the short step up to the long steps' size.
+
+## searches that waited on each other
+
+The same commit fixed a latency problem sitting beside the cost one. The survey step asked three independent retrieval questions in a `for` loop, and the top-up after a refused plan asked up to three more the same way. None depended on another's answer. They now run together through a small helper that keeps results in order and raises the first failure, because a read the run needs should fail loudly:
+
+```python
+answers = together(
+    [partial(_searched, question, limit, search, plan) for question, limit in asked]
+)
+for response in answers:
+    spent += response.usage
+    for result in response.results:
+        found.setdefault(result.url, result)
+```
+
+With smaller search ceilings, each call also has less it is allowed to generate before returning, so the two changes push in the same direction on wall time.
+
+## the other direction: a ceiling too low
+
+Cutting ceilings is not free, and I have hit the opposite failure in the same codebase. The `JUDGEMENT_TOKENS` docstring records one: at 8,192 with no effort set, a critic spent its whole budget thinking and returned finish reason `length` with no review.
+
+A second one was quieter. A chat classifier deciding between "just chat" and "regenerate the script" ran at the 512 token default, and its free text `context` field could run past that. The cut reply was unreadable JSON, the fallback for unreadable JSON was "chat", and so regeneration requests were dropped without an error. The fix gave that step 2,048 tokens and asked the prompt for a context of at most 150 words. Size the ceiling to the answer, then make the answer's size something you asked for rather than something you hope for.
+
+## what i would change
+
+I did not measure end to end savings after this change. The numbers above are ceilings, the worst case a call can bill, not what each call actually spent. The real figure needs per step reasoning and output tokens read from the usage the pipeline already records, compared over a week of runs before and after. That comparison is the next thing I would add, as a per step report rather than a single total.
+
+I would also make the ceiling a function of the parser. Every step already has a parse module that knows what it reads. If each declared the size of the answer it accepts, the plan could derive its ceiling from that plus the effort share, and copying a neighbour's constant would stop being possible. Until then, the rule I follow is the one this commit applied by hand: open the parser first, then set the number.

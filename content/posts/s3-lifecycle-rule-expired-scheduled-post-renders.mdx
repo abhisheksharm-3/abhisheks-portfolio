@@ -1,0 +1,150 @@
+---
+title: "scheduled posts failed on every platform at once"
+subhead: "instagram, tiktok, linkedin and youtube all rejected the same video. the format was fine. a 30-day s3 lifecycle rule had deleted the file the board linked to."
+date: "2026-12-03"
+keywords:
+  - "s3 lifecycle rule deleted remotion renders"
+  - "ayrshare media error every platform 229 290 176"
+  - "s3 403 access denied deleted object public url"
+  - "scheduled social post fails video link expired"
+  - "remotion lambda renders bucket expiration"
+  - "store s3 key not url for long lived media"
+tags: ["backend", "infrastructure"]
+readingTime: 8
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "why does a scheduled post fail on every social platform at the same time?"
+    answer: "When every platform rejects the same post with a media error, the shared input is the video file, and the most common shared failure is that the file is no longer reachable. Each platform downloads the media from the URL you hand the scheduler, so a deleted or private object breaks all of them at once. Before touching encoding settings or reconnecting accounts, request the first byte of the media URL yourself. If that request fails, the problem is storage, not format."
+  - question: "why does s3 return 403 instead of 404 for a deleted file?"
+    answer: "For an anonymous request, S3 only answers 404 when the caller is allowed to list the bucket. If public listing is off, a missing key comes back as 403 AccessDenied, because S3 will not tell an outsider whether the object exists. So a public render URL that used to work and now returns 403 usually means the object was deleted, not that its permissions changed. A HEAD request with credentials that can list the bucket returns the honest 404."
+  - question: "how do i check whether a stored video url is still alive without downloading it?"
+    answer: "Ask for a single byte with a range request: curl with -r 0-0, discard the body, and print only the status code. A live object answers 206 Partial Content or 200, an expired one answers 403 or 404, and the request costs almost nothing even for a 200 MB video. Running that over every stored link in a table turns a vague report into a count, which is how I counted 235 dead links out of 345."
+  - question: "should a database store the s3 url or the s3 key?"
+    answer: "Store the key and the bucket, and build the URL when you need it. A stored URL freezes one decision about where and how long the file lives, so a lifecycle rule, a bucket move or a switch to signed URLs silently breaks every row that holds it. A key lets you copy the object somewhere durable, sign a fresh URL, or check existence with a HEAD request, and the row stays valid. The URL is a view of the data, not the data."
+  - question: "is lengthening the s3 lifecycle rule enough to fix expired renders?"
+    answer: "It moves the cliff, it does not remove it. Replacing a 30-day expiry with 365 days stops the immediate failures for anything scheduled within a year, but any post scheduled further out, or any card reused after a year, will hit the same dead link. It also keeps paying to store every render ever made, including the throwaway ones. The real fix is to copy the render the user chose to keep into storage with no expiry, and let the scratch renders expire."
+toc:
+  - { id: "what-the-failure-looked-like", label: "what the failure looked like", depth: 2 }
+  - { id: "the-one-request-that-settles-it", label: "the one request that settles it", depth: 2 }
+  - { id: "where-the-dead-url-came-from", label: "where the dead url came from", depth: 2 }
+  - { id: "the-rule-that-lived-in-no-repo", label: "the rule that lived in no repo", depth: 2 }
+  - { id: "how-many-links-were-dead", label: "how many links were dead", depth: 2 }
+  - { id: "why-it-came-back-seven-weeks-later", label: "why it came back seven weeks later", depth: 2 }
+  - { id: "what-i-would-change", label: "what i would change", depth: 2 }
+  - { id: "frequently-asked-questions", label: "frequently asked questions", depth: 2 }
+relatedPosts:
+  - slug: "facebook-reels-ayrshare-one-target-two-variants"
+    title: "facebook reels isn't a platform, it's a flag"
+    readingTime: 10
+    date: "2026-06-23"
+  - slug: "remotion-jpeg-frames-bt601-bt709-color-shift"
+    title: "jpeg frames shifted the colour of every render"
+    readingTime: 11
+    date: "2026-09-28"
+---
+
+When a scheduled video fails on Instagram, TikTok, LinkedIn and YouTube at the same time, check that the file still exists before you check its format. Ours did not. A 30-day S3 lifecycle rule on the render bucket had deleted it, while the content board still held the render's raw URL. On 12 October, 235 of the 345 board rows that pointed at a render were pointing at nothing.
+
+When I picked up the ticket, the failure read like a format problem, and for a reason: every error code the scheduler returned was a media error, one per platform. None of them said "file missing", because none of the platforms got far enough to know.
+
+## what the failure looked like
+
+The report was a support ticket: a user's post had failed everywhere, repeatedly. The scheduler's history showed 14 attempts between 8 and 11 October on one URL, and every attempt failed with a platform media code: LinkedIn 164 and TikTok 290 twenty times each, Instagram 229 nineteen times, and YouTube 176 once.
+
+Four platforms, four different error codes, one video. That pattern points at the encode: wrong codec, wrong aspect ratio, a bitrate one platform tolerates and another does not. It is also exactly what you see when each platform fetches the media URL, gets an error page instead of an MP4, and reports the only thing it knows, that the media was unusable.
+
+A second video in the same ticket muddied it further. It also showed a YouTube 176, but that one was a clean H.264 file, 1080x1920, 60 seconds, that failed twice in the minutes around a YouTube account relink. Two videos, overlapping error codes, two unrelated causes.
+
+## the one request that settles it
+
+Ask the storage for one byte. A range request costs nothing even for a large file, and the status code answers the question the error codes could not:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -r 0-0 "$DOWNLOAD_LINK"
+```
+
+The render URL answered 403. That reads like a permissions change, and it was not one. For an anonymous caller, S3 only returns 404 when the caller may list the bucket; with listing private, a missing key comes back as 403 AccessDenied. A `head-object` with credentials returned the honest answer, 404: the object at `renders/<render-id>/out.mp4` was gone. It had been rendered on 28 July, 76 days before the ticket.
+
+The second video's link answered 200, so its YouTube failure really was the relink, and a retry fixed it. One curl per link split the ticket into its two causes in under a minute.
+
+## where the dead url came from
+
+The editor renders on Remotion Lambda, which writes each finished video to its own bucket under `renders/`. When the user adds the render to their content board, the frontend saves the render's output URL straight onto the board row, in `src/hooks/videoEditing/boardSave.ts`:
+
+```typescript
+export async function saveRenderToBoard(args: SaveArgs): Promise<void> {
+  if (args.selectedVideoId) {
+    const result = await updateVideoBoardItem(args.selectedVideoId, {
+      download_link: args.renderOutputUrl,
+      status: "To Post",
+    });
+    if (result.error) throw new Error(result.error);
+    return;
+  }
+  const title = args.titleOverride || args.videoTitle || "Untitled Video";
+  const result = await createVideoBoardItem({
+    title,
+    description: args.descriptionOverride || "",
+    status: "To Post",
+    download_link: args.renderOutputUrl,
+    video_script: args.keptScript,
+    script_provenance: "video_editing",
+  } as Parameters<typeof createVideoBoardItem>[0]);
+  if (result.error) throw new Error(result.error);
+}
+```
+
+`download_link` is what the scheduler later hands to every platform. So the board, which is meant to hold a video for as long as the user wants it, was holding a pointer into a bucket whose job is to hold render output for as long as rendering needs it. Those are two different lifetimes, and the code joined them with a plain string.
+
+## the rule that lived in no repo
+
+The bucket's lifecycle configuration had one rule, set in the AWS console and present in no repository:
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "expire-renders-30d",
+      "Filter": { "Prefix": "renders/" },
+      "Expiration": { "Days": 30 },
+      "Status": "Enabled"
+    }
+  ]
+}
+```
+
+On its own the rule is sensible. Remotion writes a file for every render, including every preview and every abandoned attempt, and nobody wants to pay to keep those forever. The problem is that the rule and the board write were decided separately, and neither could see the other. Reading the frontend tells you nothing about the expiry, and reading the bucket tells you nothing about who keeps its URLs.
+
+## how many links were dead
+
+One dead link means one broken post. The real question was how many board rows were holding a render URL, and how many of those still resolved. Checking every board row with a `renders/` link against the bucket gave the fleet picture on 12 October:
+
+| board status | dead render links | users affected |
+|---|---|---|
+| To Post | 34 | 22 |
+| Scheduled | 8 | 4 |
+| Posted | 158 | n/a |
+
+235 of 345 were dead. The 158 posted rows were harmless, since the platforms had already copied the video when it went out. The 42 rows in To Post and Scheduled were the ones that would fail the next time someone pressed post, and the fix for each was to re-export from the editor and put the fresh render on the card.
+
+## why it came back seven weeks later
+
+On 2 December the same failure arrived from a different user: Facebook 108, LinkedIn 164, YouTube 176, Instagram 229. This post was scheduled on 21 October to go out on 30 November, 40 days ahead. The render was fresh when it was scheduled and deleted ten days before it fired.
+
+That is the general rule the first incident had hidden: any post scheduled more than 30 days ahead with a render link will fail, however recent the render looks at scheduling time. Recovering individual cards was never going to close it.
+
+So the rule changed that day, with the existing configuration backed up first: `expire-renders-30d` became `expire-renders-365d`, same `renders/` prefix. That is a stopgap and I am treating it as one. It moves the cliff from 30 days to 365, it keeps every scratch render for a year, and the bucket has no versioning, so nothing deleted before 2 December came back. The code fix is planned and not built yet: copy the render the user keeps into the editor's own storage, which has no lifecycle rules, and store that location on the board instead.
+
+## what i would change
+
+**Store the key, not the URL.** A row holding `bucket` and `key` can be copied, re-signed, moved or checked with a HEAD request. A row holding a URL can only be fetched and hoped for.
+
+**Copy on keep, expire on scratch.** The moment a user adds a render to the board is the moment it stops being render output and becomes their content. That write should copy the object into durable storage, and the render bucket can then expire as aggressively as it likes.
+
+**Put lifecycle rules in the same repo as their readers.** A rule set by hand in the console has no reviewer who knows what reads the bucket. In infrastructure code next to the upload path, a 30-day expiry would have been one diff away from the line that stores the URL forever.
+
+**Check the link at schedule time.** If the stored object will not outlive the scheduled date, refuse the schedule and say why. That turns a five-platform failure weeks later into one clear message while the user is still on the screen.
+
+**Start every multi-platform media failure with one curl.** Four different error codes from four platforms on one video is a storage question until proven otherwise.

@@ -1,0 +1,153 @@
+---
+title: "ffmpeg on lambda ran 3.7x slower than my laptop"
+subhead: "i sized an hdr transcode budget from a laptop run. lambda decodes 10-bit hevc in software, so every hdr upload burned 623s and still timed out."
+date: "2026-12-03"
+keywords:
+  - "ffmpeg aws lambda slower than local"
+  - "lambda 10-bit hevc software decode speed"
+  - "ffmpeg speed= factor timeout budget"
+  - "hdr hlg transcode lambda timeout 900s"
+  - "estimate ffmpeg encode time from duration"
+  - "lambda 10gb 6 vcpu ffmpeg benchmark"
+tags: ["backend", "infrastructure"]
+readingTime: 10
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "why is ffmpeg so much slower on AWS Lambda than on my laptop?"
+    answer: "Matching core counts does not mean matching speed. A 10 GB Lambda gets six vCPUs, the same as the laptop I measured on, but the laptop decoded 10-bit HEVC in hardware and Lambda has no media engine, so it decodes in software. On an HLG HDR source Lambda reported speed=0.226x in its own ffmpeg output, about 6.5 frames a second, against roughly 0.83x on the laptop. When the input is 10-bit HEVC, decode sets the floor and no filter or preset change moves it."
+  - question: "how do you estimate how long an ffmpeg encode will take?"
+    answer: "Read the speed= value ffmpeg prints on stderr while it runs, on the machine that will run it in production. Speed is source seconds processed per wall-clock second, so the wall-clock cost of a pass is the source duration divided by that speed. A speed of 0.226x means about 4.4 seconds of compute per second of video. Multiply the factor by the duration, compare it to the time budget you have, and skip or reroute anything that cannot finish."
+  - question: "what should a Lambda do with a video that is too long to transcode in time?"
+    answer: "Decide before starting, not after the timeout. I estimate the encode from the probed duration and skip the pass when the estimate exceeds its share of the 900 second Lambda limit, logging the estimate so the skip is visible. Skipping meant rendering from the original file, which was already the fallback. Starting anyway and letting ffmpeg get killed produces the same result after ten minutes of billed compute, and can take the rest of the request down with it."
+  - question: "does removing the tone-map filter make an HDR to SDR transcode faster on Lambda?"
+    answer: "Not when decode is the bottleneck. On my laptop, dropping the zscale tone-map made a 30 second HLG clip encode 3.8 times faster, because the laptop decoded the HEVC in hardware and the float tone-map was the expensive step. On Lambda the same change moved ffmpeg's reported speed from 0.226x to 0.218x, which is noise. Lambda spent its time decoding 10-bit HEVC in software, so the filter chain was never the cost that mattered there."
+toc:
+  - { id: "why-the-video-needed-a-transcode-at-all", label: "why the video needed a transcode at all", depth: 2 }
+  - { id: "how-the-speed-factor-decided-what-ran", label: "how the speed factor decided what ran", depth: 2 }
+  - { id: "where-12-came-from", label: "where 1.2 came from", depth: 2 }
+  - { id: "what-lambda-said-about-its-own-speed", label: "what lambda said about its own speed", depth: 2 }
+  - { id: "why-a-cheaper-filter-changed-nothing", label: "why a cheaper filter changed nothing", depth: 2 }
+  - { id: "why-i-removed-the-pass-instead-of-tuning-it", label: "why i removed the pass instead of tuning it", depth: 2 }
+  - { id: "what-i-would-change", label: "what i would change", depth: 2 }
+  - { id: "frequently-asked-questions", label: "frequently asked questions", depth: 2 }
+relatedPosts:
+  - slug: "remotion-jpeg-frames-bt601-bt709-color-shift"
+    title: "jpeg frames shifted the colour of every render"
+    readingTime: 11
+    date: "2026-09-28"
+---
+
+I sized an HDR transcode on AWS Lambda from a speed I measured on my laptop. The laptop said the pass cost 1.2 seconds of compute per second of video. Lambda's own ffmpeg output said 4.4. With the wrong factor, every HDR upload that reached the pass ran the full 600 second ffmpeg timeout, got killed at roughly frame 4065 of 6951, and fell back to the original file anyway. Each attempt burned about 623 seconds of a 10 GB Lambda for nothing, and three requests did exactly that before I caught it.
+
+The laptop number was not sloppy. Same six cores, same ffmpeg, same file. What it hid was that the laptop decodes 10-bit HEVC in hardware and Lambda decodes it in software, and for this source decode was the whole cost.
+
+## why the video needed a transcode at all
+
+Some uploads froze in the AI video editor's renders: the picture stuck while the captions kept animating. The editor renders with Remotion on Lambda, and the reported source was an HLG HDR clip, 10-bit HEVC. When Remotion's video component cannot decode a 10-bit HEVC frame in time, it serves the previous frame again, so the video stalls under moving captions.
+
+The fix I built was a normalization pass. Before rendering, probe the source, and if it is HDR, 10-bit, variable frame rate or off the target frame rate, rewrite it into 8-bit H.264 at a constant rate. The ffmpeg call was built by a pure function so tests could assert the exact arguments:
+
+```ts
+return [
+  '-y', '-i', sourceUrl,
+  ...(filter ? ['-vf', filter] : []),
+  '-fps_mode', 'cfr', '-r', String(targetFps),
+  '-c:v', 'libx264', '-crf', '18', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+  '-colorspace', 'bt709', '-color_primaries', 'bt709',
+  '-color_trc', 'bt709', '-color_range', 'tv',
+  '-c:a', 'copy',
+  '-movflags', '+faststart',
+  outPath,
+];
+```
+
+For HDR the filter was a zscale tone-map into BT.709. The pass had to run inside the same request as transcription, analysis and the upload, all under Lambda's 900 second ceiling. So the real question was never whether it worked. It was whether it could finish in time.
+
+## how the speed factor decided what ran
+
+The pass got a fixed share of the Lambda budget, and a factor turned source duration into expected wall-clock time. Anything whose estimate overran the share was skipped before ffmpeg started:
+
+```ts
+const ENCODE_SPEED_FACTOR = 1.2;
+
+/** Share of the 900s Lambda budget the pass may spend. The remainder covers
+ *  transcription, the analysis stages, the upload and the response. */
+const NORMALIZE_BUDGET_SECONDS = 600;
+
+export function estimateNormalizeSeconds(durationSeconds: number): number {
+  return durationSeconds * ENCODE_SPEED_FACTOR;
+}
+
+export function fitsNormalizeBudget(durationSeconds: number): boolean {
+  return estimateNormalizeSeconds(durationSeconds) <= NORMALIZE_BUDGET_SECONDS;
+}
+```
+
+The same budget was also the ffmpeg timeout, `{ timeout: NORMALIZE_BUDGET_SECONDS * 1000, killSignal: 'SIGKILL' }`. So the factor was doing two jobs at once. It decided which sources were allowed to start, and it implicitly promised that anything allowed to start would finish before the kill.
+
+At 1.2 the budget admitted sources up to 500 seconds long. The test said so: `fitsNormalizeBudget(500)` was true and `fitsNormalizeBudget(501)` was false. Skipping meant rendering from the original, which is what happened before the pass existed, so a skip was safe. A timeout was not: it failed the pass after spending the whole budget.
+
+## where 1.2 came from
+
+It came from one run: 70 seconds of 1080p HLG took 85 seconds of wall clock on six cores. The comment above the constant said that was "what the Lambda gets at 10GB", and on core count alone that is true. Lambda allocates CPU in proportion to memory, and 10 GB gets six vCPUs.
+
+The factor also had history. An earlier version used a flat 480 second ceiling on the assumption that encoding ran at roughly realtime. I raised it to 700, then replaced the ceiling with the factor once I noticed 70 seconds of source had taken 85. Each step made the model more precise, and each step still measured on the laptop. Precision on the wrong machine is just a more confident wrong number.
+
+## what lambda said about its own speed
+
+Lambda reported speed=0.226x, which is a factor of 4.4. I only saw it because I had just made every branch of the pass log what it did, including the exit code and the last 2000 bytes of ffmpeg stderr on failure. Before that, a skip, a missing binary and a clean source all looked like silence.
+
+The reported upload was 231.7 seconds long. At 1.2 the estimate was 278 seconds, comfortably inside 600, so it started. At 0.226x it needed about 1,025 seconds of encoding. ffmpeg reached frame 4065 of 6951 when the 600 second timeout sent SIGKILL. That is about 6.8 frames a second, and 6951 frames at 30 fps is exactly the 231.7 second source.
+
+The fix was the constant, with the comment now naming where the number came from:
+
+```ts
+/** Wall-clock cost of the pass relative to source duration, measured on Lambda
+ *  rather than a laptop: ffmpeg reported speed=0.226x, so 4.4x. The tone-map
+ *  dominates and no cheaper chain produces correctly tagged output. */
+const ENCODE_SPEED_FACTOR = 4.4;
+```
+
+At 4.4 the 600 second budget admits 136 seconds of source. The tests moved with it, and the reported file became a test of its own:
+
+```ts
+test('only a short take fits the budget at the measured speed', () => {
+  assert.equal(fitsNormalizeBudget(60), true);
+  assert.equal(fitsNormalizeBudget(136), true);
+});
+
+test('the longest source that fits leaves the Lambda room to finish', () => {
+  assert.equal(fitsNormalizeBudget(136), true);
+  assert.equal(fitsNormalizeBudget(137), false);
+});
+```
+
+Now anything over 136 seconds skips in milliseconds with a log line naming the estimate, instead of spending ten minutes of billed compute to arrive at the same fallback.
+
+That comment has one more wrong claim in it: that the tone-map dominates. That was also a laptop finding.
+
+## why a cheaper filter changed nothing
+
+Dropping the tone-map cost nothing measurable on Lambda. On the laptop, converting to 8-bit H.264 without the zscale tone-map took 11.5 seconds for a 30 second clip against 43 seconds with it, 3.8 times faster. It also fixed the freeze just as well. Rendering 60 seconds and counting frames that barely changed from the previous one, the raw HEVC source froze 12.8 percent of frames and both converted copies froze 0.0 percent.
+
+On Lambda the same change took ffmpeg's reported speed from 0.226x to 0.218x. The filter was never the cost there. Lambda decodes 10-bit HEVC in software at about 6.5 frames a second, and the laptop has a hardware HEVC decoder. On the laptop, decode was nearly free and the float tone-map was the expensive step. On Lambda, decode was the floor under everything, and no filter or encoder preset moves the floor.
+
+That is the second time the same assumption bit. Six cores on the laptop and six vCPUs on Lambda are not the same machine when one of them has a media engine. At the decode floor a 231.7 second source needs roughly 1,060 seconds, more than the entire 900 second Lambda limit before transcription even starts.
+
+## why i removed the pass instead of tuning it
+
+Once decode was the floor, normalization could not run inside a request-path Lambda at any setting, so I reverted it rather than leave it failing quietly. Leaving it with the 4.4 factor would have made it a pass that skipped every source long enough to matter, which is worse than not having it, because it still cost a probe and still looked like a fix.
+
+Two changes from the same work were measured on their own and kept. Setting the render's colour space to BT.709 fixed crushed blacks: output luma had spanned 0 to 251 where players assume 16 to 235, and now sits at 13 to 233 on the reported source. An audio splice ramp cut the sample discontinuity at each cut from 7324 to 3585 on otherwise identical renders.
+
+The freezing stayed unfixed by this route. It needs a transcode with hardware decode, which means something like MediaConvert or a long-running worker, off the request path entirely.
+
+## what i would change
+
+Measure the constant where it will run, and read the number the tool already prints. ffmpeg writes `speed=` on stderr for every encode. One Lambda invocation with stderr in the logs would have given the true factor before I wrote any budget logic around a guess.
+
+Treat "same core count" as no evidence at all for media work. Hardware decode, instruction set and memory bandwidth all differ between a laptop and a Lambda, and for 10-bit HEVC the decoder alone was a 3.7 times difference. If I need a laptop number to start, I write it as a placeholder and make the first deploy measure the real one.
+
+Log every skip and every kill with the estimate beside it. The pass only became debuggable once a skip and a timeout each produced a line saying how long it expected to take and why. Without that, three wasted invocations would have looked like three normal renders from the original file.

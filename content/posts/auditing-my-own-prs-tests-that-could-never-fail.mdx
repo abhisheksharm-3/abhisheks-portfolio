@@ -1,0 +1,146 @@
+---
+title: "i audited 42 of my own prs: five tests could never fail"
+subhead: "a billing rewrite shipped as 42 stacked prs across four repos. a read-only audit before merge found tests that stay green whatever the code does."
+date: "2026-12-03"
+keywords:
+  - "test that can never fail python assert len dict"
+  - "computed oracle test uses the constant under test"
+  - "change detector tests delete or keep"
+  - "audit pull requests before merge test quality"
+  - "test for deleted code typescript not toHaveProperty"
+  - "stacked pull requests review large refactor"
+tags: ["testing", "backend", "process"]
+readingTime: 9
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "how can a test pass even when the code it tests is broken?"
+    answer: "The commonest way is an assertion that is true for every possible value of the thing it checks. In this case a test asserted that the length of a meter's cost payload was one, but the payload was a dictionary with exactly one key, calls, so its length was one whether the list inside held one call or none. The test looked like it checked billing and checked nothing. Asserting the actual call ids fixed it."
+  - question: "what is a computed oracle in a unit test?"
+    answer: "A computed oracle is an expected value the test derives from the code under test instead of writing down. A test that expects p_limit to equal AI_RUNS_PAGE_SIZE imports the constant it is supposed to be checking, so changing the constant from 25 to 50 changes the expectation too and the test stays green. Writing the literal 25 makes the test fail when someone changes the page size, which is the whole reason the test exists."
+  - question: "should you delete tests that only check a removed function is gone?"
+    answer: "In a typed codebase, yes. A test that asserts a module no longer exports a removed name repeats what the type checker already guarantees: any remaining use of that name fails to compile. Tests that compare the full list of a module's exports are worse, because adding any new export turns them red without any bug existing. They cost CI time on every run and only ever fail on a legitimate change."
+  - question: "how do you rank findings when an audit returns hundreds of them?"
+    answer: "Rank by what the finding lets through, not by how many rules it breaks. I used three levels: P1 when a test can let a real bug through or can never fail, P2 when a named rule is broken such as logic in a test or a mocked subject, and P3 for hygiene. Five P1s out of 168 test findings meant five fixes first, before any of the cosmetic work, and the P3s were allowed to wait."
+toc:
+  - { id: "what-the-audit-looked-at", label: "what the audit looked at", depth: 2 }
+  - { id: "a-length-check-on-a-one-key-dictionary", label: "a length check on a one-key dictionary", depth: 2 }
+  - { id: "the-test-that-imported-its-own-answer", label: "the test that imported its own answer", depth: 2 }
+  - { id: "tests-for-code-nobody-calls", label: "tests for code nobody calls", depth: 2 }
+  - { id: "change-detectors-and-what-replaced-them", label: "change detectors and what replaced them", depth: 2 }
+  - { id: "how-the-findings-were-ranked", label: "how the findings were ranked", depth: 2 }
+  - { id: "what-i-would-change", label: "what i would change", depth: 2 }
+  - { id: "frequently-asked-questions", label: "frequently asked questions", depth: 2 }
+relatedPosts:
+  - slug: "one-boolean-zeroed-a-teams-token-pool"
+    title: "the over-broad boolean that zeroed a token pool"
+    readingTime: 8
+    date: "2026-07-03"
+  - slug: "stripe-pause-release-schedule-before-trial"
+    title: "stripe pause: release the schedule before the trial"
+    readingTime: 11
+    date: "2026-08-26"
+---
+
+Before merging a billing rewrite I had built as 42 stacked pull requests across four repositories, I ran a read-only audit of every test it added. Of 279 test files, five had a defect bad enough that the test could not catch the bug it was named after. Two of them could never fail at all. Every one of the five was green in CI.
+
+The rewrite moved AI usage billing for a video content platform onto one reserve, settle and fail flow shared by a Python tool backend, a React frontend, a video-editing service and a thumbnail service. It was a lot of new code written quickly, and a green suite was the main thing telling me it worked. The audit was there to check whether that signal meant anything.
+
+## what the audit looked at
+
+The audit read every added or changed test at each PR's head, without checking anything out or running anything. It diffed each PR three-dot against its live base, so a finding was only counted when the PR itself introduced it.
+
+The scope was 45 open PRs and 279 test files: 112 in the backend, 146 in the frontend, 13 in video editing and 8 in the thumbnail service. The result was 5 P1, 52 P2 and 111 P3 findings. A separate pass over the source code against the same written rules found 149 P1, 277 P2 and 175 P3 items in new code, and listed 3,334 pre-existing ones without asking for them to be fixed.
+
+Most of the new suite was good. The billing tests went through the real seam with an `httpx.MockTransport` fake for the database and the model provider, and asserted literal payloads. All 70 rows of the billing oracle carried a named break and a literal expected value. The problems were concentrated, which is what made them fixable in a day.
+
+## a length check on a one-key dictionary
+
+The worst finding was in the thumbnail service. The test for "a generated image is billed to the run" ended like this:
+
+```python
+await OpenRouterImageGenerator().generate_images(ctx, image_request())
+assert len(ctx.meter.cost_calls()) == 1
+```
+
+It reads like "exactly one call was metered". But `cost_calls()` builds the payload for the settle RPC, and that payload is a dictionary with one key:
+
+```python
+def cost_calls(self) -> dict[str, list[dict[str, Any]]]:
+    """The p_cost_calls payload for settle_ai_run."""
+    return {"calls": [call.as_json() for call in self._calls]}
+```
+
+`len()` of that dictionary is 1 whether the list holds one call, ten calls or none. If the generator stopped metering entirely, the test would still pass, and the bug it existed to catch is an image the customer never pays for. The text-generation test in the same service had the same line.
+
+The fix asserts the thing that matters, the generation id the provider returned:
+
+```python
+assert [call.generation_id for call in ctx.meter.calls] == ["gen-1730500000-AbCdEfGhIjKlMnOp"]
+```
+
+Now a missing call, an extra call or the wrong call each turn it red. Both tests were fixed the same afternoon the audit landed.
+
+## the test that imported its own answer
+
+The second kind of P1 was a computed oracle. An admin view lists a user's AI runs, and the RPC behind it caps a page at 25 rows. The test's doc comment said it caught "a limit above the function's 25 cap". Its expectation was:
+
+```typescript
+expect(rpcMock).toHaveBeenCalledWith("admin_list_ai_runs", {
+  p_user_id: "u1",
+  p_limit: AI_RUNS_PAGE_SIZE,
+  p_cursor_created_at: undefined,
+  p_cursor_id: undefined,
+});
+```
+
+`AI_RUNS_PAGE_SIZE` is the constant under test. Raise it to 50 and the expectation rises with it, and the test stays green while the frontend asks for more rows than the function allows. The fix was one token per assertion:
+
+```typescript
+p_limit: 25,
+```
+
+The rule this breaks is simple to state: the expected value in a test is a literal or a hand-checked fixture, never something the code computes. The audit found the same pattern in six more places in the backend, such as `MAX_VERSIONS` and `MAX_MESSAGE_BYTES`, and those went into the P2 pile.
+
+## tests for code nobody calls
+
+Two more P1s were tests for functions no service called. `active_slug()` and `record_settlement()` in the shared core package had full tests and no callers outside those tests. A green test for dead code is not harmless: it makes the function look used, so nobody deletes it, and it adds a run to every CI job.
+
+The fix deleted the functions and their tests together. The commit that split the core package's oversized modules says it plainly: `active_slug`, `read_ssm` and `record_settlement` had no caller outside their tests and are deleted.
+
+The frontend had a version of this that went the other way. Seventeen tests asserted that a removed export was gone, with `expect(module).not.toHaveProperty(...)` or by comparing `Object.keys(module)` to a list. TypeScript already refuses any use of a removed name, so those tests could only ever fail when someone added a new export, which is not a bug.
+
+## change detectors and what replaced them
+
+A change detector is a test that fails on legitimate changes and never on bugs. The audit flagged dozens. Two examples from the backend cleanup I did on 4 November:
+
+```python
+def test_the_develop_atomisation_tool_is_the_develop_atomisation_lambda():
+    expected = "https://<one deployed lambda url>.lambda-url.us-east-2.on.aws"
+    assert function_urls("develop")["AtomisationFunctionUrl"] == expected
+```
+
+That test pinned one deployed URL. The test above it in the same file, which checks that no two tools share a Lambda URL, catches the real class of bug, so it stayed and the pinned one went. A test that pinned prompt wording went the same way, and a board lookup test that pinned the query limit to exactly 10 now asserts only that the lookup reads more than one row, which is what the exact-title match needs.
+
+The biggest single cleanup was in the scripting services. The same research options, source lines and loop caps were tested twice, once in the short-form service and once in the long-form one. They are now tested once against the shared module, and the commit came out at 158 lines added and 279 removed. A sibling commit that moved shared stream handling into one place and removed dead code came out at 215 added and 326 removed.
+
+On the frontend, the better fix was a type instead of a test. The user list selects a fixed set of columns, and a test pinned that list. Making the row type's optional fields required means the typed select stops compiling when a column is dropped, so the column test went and a behaviour test took its place.
+
+## how the findings were ranked
+
+Each finding got one of three levels, defined by what it lets through:
+
+1. **P1:** a rule is broken in a way that lets a real bug through, or leaves the test meaningless.
+2. **P2:** a named rule is broken: logic in the test, a computed oracle, a mocked subject, a duplicate, a test for deleted code, a fixed wait.
+3. **P3:** hygiene, such as one behaviour per test or ids that never vary.
+
+Ranking by what slips through is what made 168 findings manageable. The five P1s took an afternoon. The P2s were mostly mechanical, swapping a computed value for a literal or collapsing copies into one table. The P3s could wait for the next time each file was touched.
+
+Deleting assertions was deliberately harder than adding them. The repo has a hook that refuses an edit removing assertions from an existing test file until a reason is recorded, so every delete in this cleanup has a written "why this test is wrong" next to it.
+
+## what i would change
+
+I would run the audit per PR, not on a stack of 42. Every P1 was visible in the PR that introduced it, and the dictionary-length test was copied into a second file before anyone read the first. Five findings at PR one is a review comment. Five findings spread across a finished stack is an afternoon of rework under merge pressure.
+
+I would also make every new test prove it can fail before it lands: introduce the break the test is named after, watch it go red, restore. The `len()` test and the computed oracle would both have stayed green under that check, and that is a five-minute step against a test that would otherwise have guarded nothing for months.

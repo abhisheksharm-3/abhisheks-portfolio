@@ -1,0 +1,147 @@
+---
+title: "search_path = '' broke prod through a trigger"
+subhead: "i locked one postgres function to an empty search_path. dev passed. prod failed every go-live webhook, because a trigger it fired inherited the setting."
+date: "2026-12-03"
+keywords:
+  - "postgres search_path empty string trigger fails"
+  - "relation does not exist security definer trigger"
+  - "supabase function search_path mutable fix"
+  - "trigger inherits caller search_path postgres"
+  - "pg_proc proconfig dev prod drift"
+  - "alter function set search_path public pg_temp"
+tags: ["backend", "infrastructure"]
+readingTime: 8
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "why does a trigger fail when the function that fired it sets search_path to empty?"
+    answer: "A function declared with SET search_path applies that setting for the whole duration of its call, and every trigger fired by its writes runs inside that call. A trigger function with no search_path of its own does not reset anything; it inherits whatever is in effect. If the caller set it to an empty string, the trigger sees no schemas at all, so an unqualified table name such as recent_activities cannot be resolved and the insert raises relation does not exist."
+  - question: "does SECURITY DEFINER change the search_path a function uses?"
+    answer: "No. SECURITY DEFINER changes whose privileges the function runs with, not how names are resolved. A definer function without a SET search_path clause still resolves unqualified names through the search_path of the session or the calling function. That is why Postgres documentation recommends pinning search_path on every definer function: the privilege boundary is fixed, but the name lookup is still borrowed from whoever called it, and it can change underneath you."
+  - question: "why did the same code work on the development database?"
+    answer: "The trigger on dev already had search_path pinned to public, pg_temp, applied by hand at some earlier point with no migration recording it. Production had the trigger exactly as the original migration created it, with no setting. The repository therefore described a database that matched neither environment fully, and the one difference that mattered lived only in pg_proc.proconfig on dev. Tests and manual checks on dev could not have caught it."
+  - question: "how do you find every function that could break the same way?"
+    answer: "Query pg_proc for functions in your schema where prosecdef is true and proconfig is null or has no search_path entry. On that day production returned 28 such definer functions in public. Then, before you ship any function with search_path set to empty, list the triggers on every table it writes and check whether each trigger function is pinned or schema-qualifies its tables. Run the same query on dev and prod and diff the results, because hand-applied settings are exactly the drift you are looking for."
+  - question: "should the trigger be fixed with schema-qualified names or a pinned search_path?"
+    answer: "Either fixes this failure. Pinning with ALTER FUNCTION ... SET search_path = public, pg_temp is one line, needs no change to the function body, and is easy to roll back, which mattered for a production hotfix. Schema-qualifying every table reference inside the body is the stronger long-term form because the function no longer depends on any search_path at all. I shipped the pin as the hotfix and treat qualification as the standard for new functions."
+toc:
+  - { id: "what-broke", label: "what broke", depth: 2 }
+  - { id: "why-a-trigger-inherits-an-empty-search-path", label: "why a trigger inherits an empty search_path", depth: 2 }
+  - { id: "why-dev-never-failed", label: "why dev never failed", depth: 2 }
+  - { id: "the-one-line-fix", label: "the one-line fix", depth: 2 }
+  - { id: "finding-the-other-27", label: "finding the other 27", depth: 2 }
+  - { id: "what-i-would-change", label: "what i would change", depth: 2 }
+  - { id: "frequently-asked-questions", label: "frequently asked questions", depth: 2 }
+relatedPosts:
+  - slug: "facebook-reels-ayrshare-one-target-two-variants"
+    title: "facebook reels isn't a platform, it's a flag"
+    readingTime: 10
+    date: "2026-06-23"
+---
+
+Setting `search_path = ''` on a Postgres function hardens that function and quietly changes every trigger it fires. On 19 November a function I had written that way started marking social posts as live, and on production every one of those writes failed, because a 2025 trigger on the same table inserted into an unqualified table name and inherited my empty search path. Dev passed the whole time. The difference between the two databases was one setting someone had applied by hand and never written into a migration.
+
+The webhook endpoint returned 500 on every go-live delivery for about a day. The first signal was not our monitoring. It was an email from the posting provider saying our endpoint had failed 10 deliveries in 24 hours, last code 500.
+
+## what broke
+
+The posting webhook calls one RPC when a scheduled post goes live: it merges the platform's result into the card and, when the post is confirmed, moves the card to `Posted`. I wrote it in SQL with an empty search path, which is the hardened form for a function that only the service role calls:
+
+```sql
+CREATE OR REPLACE FUNCTION public.apply_post_webhook(
+  p_ayrshare_post_id text, p_owner uuid, p_body jsonb, p_mark_posted boolean)
+RETURNS TABLE (id uuid, user_id uuid, title text)
+LANGUAGE sql
+SET search_path = ''
+AS $$
+  UPDATE public.video_board v
+  SET ayrshare_post_details = jsonb_build_array(public.merge_post_webhook(v.ayrshare_post_details, p_body))::json,
+      status = CASE WHEN p_mark_posted THEN 'Posted'::public.status_enum ELSE v.status END
+  WHERE v.ayrshare_post_id = p_ayrshare_post_id AND v.user_id = p_owner
+  RETURNING v.id, v.user_id, v.title::text
+$$;
+```
+
+Every name in it is schema-qualified, so the function itself was fine. The failure came from a trigger that fires after any update on `video_board` and logs an activity row when a card becomes `Posted`. The prod logs said `relation "recent_activities" does not exist`, the RPC rolled back, and the card never moved.
+
+## why a trigger inherits an empty search_path
+
+A trigger runs inside the call that fired it, so it sees the caller's search path unless it sets its own. `SET search_path = ''` on a function is not scoped to that function's own statements. It holds for the whole call, including every trigger its `UPDATE` fires.
+
+This is the trigger, from the migration that created it in July 2025:
+
+```sql
+CREATE OR REPLACE FUNCTION log_video_board_activity()
+RETURNS TRIGGER AS $$
+DECLARE
+  user_display_name TEXT;
+BEGIN
+  IF NEW.status = 'Posted' AND (OLD.status IS NULL OR OLD.status != 'Posted') THEN
+    -- (user_display_name is read from auth.jwt() here, trimmed for the post)
+    INSERT INTO recent_activities (user_id, activity_type, description, entity_id)
+    VALUES (NEW.user_id, 'ticket_moved', user_display_name || ' posted a video', NEW.id);
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+```
+
+`recent_activities` has no schema. `SECURITY DEFINER` does not help: it changes whose privileges the function runs with, not how it resolves names. With an empty search path there is no `public` to look in, so the table does not exist as far as the trigger is concerned.
+
+Every older caller of this trigger ran with the default search path, which includes `public`, so the unqualified name had resolved for over a year. Hardening the new caller moved the breakage into code I had not touched.
+
+## why dev never failed
+
+Dev's copy of the trigger already had `search_path = public, pg_temp`, set directly on the database with no migration doing it. Production's copy had no setting at all. You only see this by asking the catalogue:
+
+```sql
+select proconfig
+from pg_proc
+where oid = 'public.log_video_board_activity'::regproc;
+```
+
+On dev that returned `{"search_path=public, pg_temp"}`. On prod it returned `null`. The repository matched prod, dev had drifted, and every check I had run before the release was run against the database that could not fail.
+
+## the one-line fix
+
+I pinned the trigger's search path, first on prod by hand to stop the 500s, then as a migration so the two databases could not drift on it again. Before applying it on prod I saved the old definition and its `proconfig`, which was `null`.
+
+```sql
+ALTER FUNCTION public.log_video_board_activity() SET search_path = public, pg_temp;
+```
+
+The rollback is the reverse, and its comment says what it costs:
+
+```sql
+-- Restores the unpinned trigger, which breaks aryshare-webhook's apply_post_webhook again;
+-- roll back only alongside that function.
+ALTER FUNCTION public.log_video_board_activity() RESET search_path;
+```
+
+The last `relation does not exist` error in the webhook's logs was at 05:33 UTC on 20 November, and the next post that went live moved its card to `Posted`.
+
+## finding the other 27
+
+The trigger was not special. That day production had 28 `SECURITY DEFINER` functions in `public` with no pinned search path, and each one resolves unqualified names through whatever its caller set. Any of them fired from a hardened function breaks the same way:
+
+```sql
+select p.oid::regprocedure as fn, p.proconfig
+from pg_proc p
+join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'public'
+  and p.prosecdef
+  and not exists (
+    select 1 from unnest(coalesce(p.proconfig, '{}')) c where c like 'search_path=%'
+  );
+```
+
+Run it on both environments and diff the output. Anything that appears on one side only is a hand-applied setting, and that is the drift that hid this failure.
+
+## what i would change
+
+Before shipping any function with `search_path = ''`, list the triggers on every table it writes and check each trigger function is pinned or qualifies its tables. That check takes a minute and would have caught this before release.
+
+I would also stop treating dev as a copy of prod for function settings. A migration that pins all 28 functions in one pass, plus the catalogue query above run against both databases in CI, turns this from something you find in a provider's failure email into a red check on the pull request.
+
+New functions should schema-qualify every table, the way `apply_post_webhook` already does. A pinned search path fixes the symptom; qualified names remove the dependency.

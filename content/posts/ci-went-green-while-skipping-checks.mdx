@@ -1,0 +1,107 @@
+---
+title: "ci that went green while it quietly skipped work"
+subhead: "a crashed tool read as absent, one test worker per shard, e2e timeouts that never alerted, and a renamed command that passed every pull request on its own."
+date: "2026-12-03"
+keywords:
+  - "ci check skipped silently green"
+  - "vitest maxWorkers github actions 2 vcpu"
+  - "github actions timeout cancelled not failure"
+  - "npx no-install tool crash skip"
+  - "local pre-push gate differs from ci"
+  - "ci select tests by rule not list"
+tags: ["infrastructure", "testing"]
+readingTime: 10
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "why does a ci step pass when the tool it runs crashed?"
+    answer: "Because the step usually checks whether the tool exists by running it, and treats any non-zero exit as absence. In our gate the probe was `npx --no-install <tool> --version`, and a failed probe printed a skip line and returned true. When jscpd crashed on Node 20.16 with ERR_REQUIRE_ESM, the probe failed for a reason that had nothing to do with installation, and the duplication check reported a skip on every run for months. A presence check has to tell 'not installed' apart from 'installed and broken', or it turns every crash into a pass."
+  - question: "how many vitest workers run on a github actions runner?"
+    answer: "Vitest 2 defaults to the number of CPUs minus one, with a floor of one. Private-repository ubuntu-latest runners have 2 vCPUs, so the default is a single worker and each shard runs its test files one at a time. Passing --maxWorkers=2 puts the second core to work. In our case that, together with running non-DOM tests in the node environment instead of jsdom, took shards from about 970 seconds to 579 and 479 seconds. Keep each worker's heap times the worker count, plus the main process, under the runner's 8 GB."
+  - question: "why doesn't if: failure() run when a github actions job times out?"
+    answer: "A job that hits timeout-minutes ends with the conclusion cancelled, not failure, and a step guarded by if: failure() only runs on failure. Our end-to-end workflow opened a tracking issue on failure, so the 44 of 104 runs that hit their 30 minute timeout in one week opened nothing, and the rest were cancelled by the next push's concurrency group. About 2,000 runner minutes a week produced zero completed runs and zero alerts. Use if: failure() || cancelled(), or alert on the absence of a successful run."
+  - question: "why does code pass the local pre-push gate and fail ci?"
+    answer: "Because the two gates are separate scripts and they drift. Our pre-push hook ran the shared check runner and then vitest, while CI also ran a stricter TypeScript project for the newer src/v2 code with noUncheckedIndexedAccess turned on. A test that destructured two elements from getAllByRole passed every local check and failed CI. The fix is to make one of them call the other, or to run the stricter typecheck in the hook too, and until then to treat 'the local gate passed' as a claim about the local gate only."
+---
+
+Our CI reported green on checks it had not run. The duplication check had been skipped on every pull request since the gate went in during June, because the tool crashed and the crash read as "not installed". The test shards each ran one file at a time on a 2-vCPU runner. The end-to-end workflow burned about 2,000 runner minutes a week in one week of November and finished zero runs, and its failure alert never fired once. None of it was a red build. All of it was a green or grey one.
+
+I found these over two months of working on the CI for a client's AI video platform, a Vite and React app with about 3,850 test files and Supabase edge functions behind it. Each one is a small thing. Together they meant the pipeline was claiming work it did not do, and every claim looked like a pass.
+
+## how does a crashed tool turn into a pass?
+
+A crash becomes a pass when the gate checks for a tool by running it and reads any failure as absence. The gate here is the team's shared check runner, an engineering harness used across several repos, and its presence probe is one line:
+
+```javascript
+export const have = (tool) =>
+  spawnSync("npx", ["--no-install", tool, "--version"], { stdio: "ignore" }).status === 0;
+```
+
+The duplication step calls it before running jscpd. If `have("jscpd")` is false, the step logs that jscpd is not installed, prints a skip, and returns true, so the check passes. That is a reasonable default for a gate that runs in many repos, some of which never install jscpd.
+
+In this repo jscpd was installed. It crashed. jscpd 4.2.5 needs `require()` of an ES module, which Node supports from 20.19 and 22.12, and CI ran Node 20.16. `--version` exited non-zero with `ERR_REQUIRE_ESM`, `stdio: "ignore"` threw the error away, and the log said skip. Locally developers ran Node 24, where jscpd worked, so nobody saw the crash on their own machine.
+
+The fix that stuck was not in the harness. It was moving CI to the Node version developers already used. On 7 October I set `.nvmrc` to 24.13.1 and made every CI job read it with `node-version-file: .nvmrc`. That one change also explained 76 test files that passed locally and failed on CI, because Node 20 has no global `navigator` and no native `WebSocket`. Two separate mysteries had the same cause, a runtime nobody was looking at.
+
+## why did each test shard use only one core?
+
+Vitest sized its worker pool from the runner, and the runner was smaller than anyone assumed. Vitest 2 defaults to the CPU count minus one, and private-repository `ubuntu-latest` runners have 2 vCPUs, so every shard ran exactly one worker. A 4-way shard was really four single-threaded runs.
+
+I measured it from a release run where vitest printed its own breakdown over 2,937 files: 2,863 seconds total, of which tests were 277 seconds. 46% of the time was building a jsdom environment per file and 15% was the setup file, both paid once per file whether the file touched the DOM or not. The same work cost 0.128 seconds per file locally and 0.97 seconds per file on CI.
+
+So the change on 7 October did two things. About 1,600 of the 3,844 test files never touch the DOM, so vitest now defaults to the `node` environment, and component and hook tests get jsdom by name. Then the shard command got the second core:
+
+```yaml
+- name: Run vitest
+  # Main process 3 GB plus two workers at 2 GB each (vitest.config.ts) stays
+  # under the runner's 8 GB.
+  env:
+    NODE_OPTIONS: --max-old-space-size=3072
+  run: npx vitest run --shard="$SHARD/$SHARDS" --maxWorkers=2 --reporter=dot
+```
+
+Shards went from about 970 seconds to 579 and 479 seconds. Locally the full suite went from 586 to 412 seconds. The same default bit in the other direction on laptops: on an 8-core machine vitest runs 7 workers, and heavy jsdom tests hit their 5 second timeout under that contention while passing alone, so the local gate runs on 4 workers. Vitest 2 rejects a max below its default min, so `--minWorkers=1` goes with it.
+
+## why did a timed-out e2e run never open an issue?
+
+Because a job that hits `timeout-minutes` ends as `cancelled`, and the alert only listened for `failure`. The post-merge Playwright workflow ends with this step:
+
+```yaml
+- name: Open an issue on failure
+  if: failure()
+  uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+```
+
+I pulled a week of runs from the Actions API between 19 and 26 November. Of 104 runs, 44 hit the 30 minute timeout, because one spec waits 60 seconds per locator. The rest were cancelled by the next push, since the workflow uses a concurrency group with `cancel-in-progress: true` and the integration branch takes several merges a day. Completed runs: zero. Issues opened: zero. Minutes spent: about 2,000.
+
+Each piece of that is correct on its own. The concurrency group is the right call for a slow post-merge job. The timeout is the right guard. The issue step is the right alert. Combined, they built a job that could not finish and could not complain. The decision we took is to move end-to-end runs off every push to a fixed schedule on weekday afternoons in India, plus the promotion pull request into main. That change is agreed and has not landed yet, so for now the workflow still runs on every push.
+
+## how did a version bump turn the whole gate into a no-op?
+
+Version 0.21 of the check runner renamed the command CI called, and the old name kept existing with a different meaning. Before 0.21, `report <base>` ran the CI gate and failed on violations. From 0.21 it opens a readiness dashboard that ignores its argument and always exits 0. The gate moved to `ci-report`.
+
+The local `eval` command was unaffected, so the hook still failed bad pushes and the upgrade looked clean everywhere a developer would look. The only place it changed was a CI job that would now be green on every pull request. I caught it in the upgrade commit on 8 October by running both commands on the same oversized change, a 2,133-file diff: `report` exited 0 and `ci-report` failed it on pull request size. The workflow diff was one word (the runner's package name is shortened to `harness` here):
+
+```diff
+- run: npx --no-install harness report "${{ needs.classify.outputs.base }}"
++ run: npx --no-install harness ci-report "${{ needs.classify.outputs.base }}"
+```
+
+The lesson for anyone shipping a gate tool: reusing a command name for something that cannot fail is the most dangerous rename a gate can ship, because every caller upgrades into a silent pass.
+
+## why did the local gate pass code that ci rejected?
+
+The pre-push hook and CI were two different lists of checks, and one check lived only in CI. The hook runs the check runner's `eval` and then vitest. CI also runs a strict typecheck for the newer `src/v2` code with `noUncheckedIndexedAccess` turned on. On 12 October a pull request passed the full local gate and failed CI on `const [a, b] = screen.getAllByRole(...)` in a test, because under that flag both `a` and `b` are possibly undefined.
+
+The tempting fix is to add the one missing check to the hook. The underlying problem is that the two gates are maintained separately, and they will drift again on the next check someone adds to one side. The same week I rewrote the CI jobs to select by rule instead of by list: no job names a test file, a suite or a migration. Typecheck fails only on errors the change adds relative to its base. Deno tests are every file containing `Deno.test`, which picked up two edge functions whose tests had never run because a hand-kept folder list missed them.
+
+## what i would change
+
+I would make every skip loud. A skip should be a distinct state in the summary, counted and shown next to passes, not a log line inside a passing step. If jscpd's skip had been a yellow row in the job summary, someone would have asked why a tool that was in `package.json` was missing.
+
+I would change the harness's probe to separate absence from breakage: check that the binary resolves first, and treat a resolved binary that fails `--version` as a failure. That is the change I would propose upstream first, because it is the only one of these that would hide the next crash too.
+
+And I would alert on the absence of success rather than the presence of failure. A post-merge job that has not completed green in 24 hours is the signal. That catches timeouts, cancellations, and a workflow that stopped triggering, none of which ever produce a `failure` conclusion.
+
+This was one repo on GitHub-hosted runners with one check runner. I have not checked how other CI providers report a timed-out job, so the `cancelled` detail is specific to GitHub Actions.

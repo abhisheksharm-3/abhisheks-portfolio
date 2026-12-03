@@ -1,0 +1,135 @@
+---
+title: "109 edge functions one deploy away from a cors error"
+subhead: "supabase edge workers now boot with --no-remote. a function that still imports deno.land or esm.sh dies on its next deploy, and the browser calls it cors."
+date: "2026-12-03"
+keywords:
+  - "supabase edge function cors error after deploy"
+  - "worker boot error a remote specifier was requested no-remote"
+  - "supabase edge function 503 BOOT_ERROR"
+  - "deno.land std serve to Deno.serve migration"
+  - "esm.sh supabase-js to npm specifier edge function"
+  - "debug supabase edge function preflight OPTIONS curl"
+tags: ["backend", "infrastructure"]
+readingTime: 8
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "why does my supabase edge function fail with a cors error right after i deploy it?"
+    answer: "Check whether the worker booted before you touch any origin settings. Supabase edge workers now start with the --no-remote flag, so a function bundle that still has to fetch a dependency from deno.land or esm.sh at boot never starts. The platform answers with a 503 that carries no access-control-allow headers, and the browser reports the missing headers as a CORS failure. The real error is a boot error, and the code itself may be fine."
+  - question: "how do i tell a real cors problem from an edge function that failed to boot?"
+    answer: "Send the preflight yourself with curl -i -X OPTIONS against the function URL, with no auth and no body. A function that boots runs its own OPTIONS handler and answers 200 with the CORS headers your code sets. A function that never started answers 503 with an sb-error-code: BOOT_ERROR header. That one request separates the two cases in seconds, while staring at browser devtools only ever shows you the CORS symptom."
+  - question: "why do some edge functions with deno.land imports still work?"
+    answer: "Because the deployed bundle is older than the runtime change. In my project, functions deployed in August and early September with the same deno.land import kept booting, while one redeployed in September died immediately. Deploy date predicted the failure, not import style. Every untouched function with a remote import is a working bundle that breaks on its next deploy, which is why the problem shows up during unrelated releases instead of when the runtime changed."
+  - question: "what is the fix for worker boot error a remote specifier was requested?"
+    answer: "Remove every remote specifier from the function and anything it imports. Replace the serve import from deno.land/std with the built-in Deno.serve, which needs no import at all, and replace https://esm.sh/@supabase/supabase-js@2 with npm:@supabase/supabase-js@2, which the runtime resolves without fetching at boot. In my case that was two lines per function, then a redeploy and an OPTIONS probe to confirm the worker answers with its own headers again."
+toc:
+  - { id: "what-the-browser-said-and-what-was-true", label: "what the browser said and what was true", depth: 2 }
+  - { id: "how-to-tell-a-boot-error-from-cors-in-one-request", label: "how to tell a boot error from cors in one request", depth: 2 }
+  - { id: "why-a-deploy-breaks-code-that-did-not-change", label: "why a deploy breaks code that did not change", depth: 2 }
+  - { id: "the-two-line-fix", label: "the two-line fix", depth: 2 }
+  - { id: "how-many-functions-are-one-deploy-away", label: "how many functions are one deploy away", depth: 2 }
+  - { id: "proving-what-is-actually-deployed", label: "proving what is actually deployed", depth: 2 }
+  - { id: "what-i-would-change", label: "what i would change", depth: 2 }
+  - { id: "frequently-asked-questions", label: "frequently asked questions", depth: 2 }
+---
+
+A Supabase edge function I had not touched in weeks started failing from the browser with a CORS error. Nothing about CORS had changed. The worker never booted: Supabase now starts edge workers with `--no-remote`, the function's bundle still imported `https://deno.land/std@0.168.0/http/server.ts`, and a bundle that has to fetch code at boot dies before your OPTIONS handler can send a single header.
+
+When I checked the repo afterwards, 109 of its 122 functions carried the same import. Each one was working, and each one was one deploy away from the same failure. Today the branch has grown to 139 functions, and 118 of them still are. This post covers how I told the boot error apart from CORS, the two-line fix, and how to find every function in the same state before a release finds it for you.
+
+## what the browser said and what was true
+
+The browser said the preflight failed with no `Access-Control-Allow-Origin` header. That was accurate and useless. The function was an internal admin tool that mints a short-lived token, and every attempt to use it failed the same way on dev.
+
+The function logs told the real story:
+
+```text
+worker boot error: failed to bootstrap runtime: failed to create the graph:
+A remote specifier was requested: "https://deno.land/std@0.168.0/http/server.ts",
+but --no-remote is specified.       at file:///src/index.ts:1:23
+```
+
+Line 1, column 23 is the `serve` import. The runtime refused to fetch it, the module graph never built, and the worker never started. Supabase then answered the request itself with a 503, and its 503 carries no CORS headers. The browser saw a cross-origin response without the headers it needed and reported the only thing it could see.
+
+## how to tell a boot error from cors in one request
+
+Send the preflight by hand before touching any origin settings:
+
+```bash
+curl -i -X OPTIONS "https://<project-ref>.supabase.co/functions/v1/<function-name>"
+```
+
+A function that boots runs its own OPTIONS branch and answers `200` with the headers your code sets. A function that never started answers `503` with `sb-error-code: BOOT_ERROR` in the response headers. No auth, no body, one request.
+
+I now run this after every edge function deploy, whatever the change was. It is the cheapest check that the thing you just shipped can start at all, and it catches this class of failure before a user does.
+
+## why a deploy breaks code that did not change
+
+The code did not change. The runtime did, and only new bundles feel it. A function deployed before the runtime started passing `--no-remote` keeps its old bundle, which had already resolved its imports, so it boots fine. The next time anyone deploys it, the new bundle hits the flag and dies.
+
+That made deploy date the predictor, not import style. I had functions deployed on 10 August and 8 September with the identical `deno.land` import that still booted, next to one redeployed in September that did not. So the failure does not show up when the platform changes. It shows up weeks later, in whichever release happens to redeploy an old function, attached to a pull request that never touched it.
+
+That is exactly what the next release would have done. It redeployed three functions with remote specifiers. One was the live publishing path, active on a bundle from 25 August, which worked only because nobody had redeployed it yet. Two others had never been deployed at all, so they would have failed on their very first boot.
+
+## the two-line fix
+
+Both remote imports have built-in replacements that need no fetch at boot. This is the actual diff on the admin function:
+
+```diff
+-import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
++import { createClient } from "npm:@supabase/supabase-js@2";
+
+-serve(async (req) => {
++Deno.serve(async (req) => {
+   if (req.method === "OPTIONS") {
+     return new Response("ok", { headers: corsHeaders });
+```
+
+`Deno.serve` has been built into Deno since 1.35, so the std `serve` wrapper is dead weight. The `npm:` specifier is resolved by the runtime itself instead of an HTTP fetch to esm.sh. No logic changed, which is the point: the diff is safe to put in front of any release that redeploys the function.
+
+I shipped the admin function first, alone, so the fix was proven before it rode along with anything else. The release fix then converted the three functions it was about to deploy, five lines across three files.
+
+## how many functions are one deploy away
+
+Count them from the branch you release from, not the working tree:
+
+```bash
+total=0; remote=0
+for dir in $(git ls-tree -d --name-only origin/develop-revamp supabase/functions/ | grep -v '/_'); do
+  git cat-file -e "origin/develop-revamp:$dir/index.ts" 2>/dev/null || continue
+  total=$((total + 1))
+  git show "origin/develop-revamp:$dir/index.ts" | grep -qE "https://(deno.land|esm.sh)" && remote=$((remote + 1))
+done
+echo "$remote of $total functions import a remote specifier"
+```
+
+This only reads each entry file, so it undercounts: a function with a clean `index.ts` can still pull a remote import through a `_shared` module. Grep the shared folder too before trusting the number.
+
+When I first ran it the answer was 109 of 122. I did not convert all of them in one pull request, on purpose. A 109-file change touches every function without testing any of them, and a deploy of all 109 is the very event that would break whatever I got wrong. The rule I follow instead: any release that redeploys a function converts that function's imports in the same pull request, and gets an OPTIONS probe after deploy.
+
+## proving what is actually deployed
+
+The repo cannot tell you what is live, because nothing in it deploys functions. Deploys happen from a laptop, so git has no record of who deployed what, or when. Two Management API calls fill that gap:
+
+```bash
+curl -s "https://api.supabase.com/v1/projects/<ref>/functions/<slug>" \
+  -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN"
+
+curl -s "https://api.supabase.com/v1/projects/<ref>/functions/<slug>/body" \
+  -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" -o fn.eszip
+LC_ALL=C grep -a -c "npm:@supabase/supabase-js" fn.eszip
+```
+
+The first returns `version` and `updated_at`, which is how I knew the publishing function was on a bundle from 25 August. The second downloads the deployed bundle, and for recent deploys the source sits in it as text, so a grep proves the fix is actually live rather than assumed.
+
+One thing I could not prove. Three functions with the old imports were deployed to production on 28 September with `supabase functions deploy --use-api` and all booted fine. Server-side bundling seems to resolve the remote imports at deploy time, so the breaking path is likely a local bundle deploy. I have one data point for that, not a rule, so I probe OPTIONS after every deploy either way.
+
+## what i would change
+
+Three things, cheapest first:
+
+1. A CI step that fails on `https://deno.land` or `https://esm.sh` in any file a pull request changes under `supabase/functions`. That stops new remote imports without forcing the 118-file migration.
+2. A deploy script, instead of ad hoc CLI calls, that runs the OPTIONS probe and fails loudly on a `BOOT_ERROR`.
+3. Treat "CORS error from an edge function" as "check the boot first" in the runbook. Every minute I spent thinking about origins was a minute spent on a header problem that did not exist.

@@ -1,0 +1,145 @@
+---
+title: "iphone takes stuttered though every frame was there"
+subhead: "safari on ios captured frames evenly and stamped them on a 48 hz grid. mediaconvert trusted the stamps. a copy-only ffmpeg restamp took 0.38 s per take."
+date: "2026-12-03"
+keywords:
+  - "iphone safari video choppy after mediaconvert"
+  - "ios mediarecorder jittered frame timestamps"
+  - "ffmpeg setts bitstream filter restamp pts"
+  - "mediaconvert framerate conversion duplicate drop interpolate"
+  - "variable frame rate iphone recording stutter"
+  - "fix choppy phone video without re-encoding"
+tags: ["backend", "infrastructure"]
+readingTime: 10
+type: "technical"
+searchIntent: "informational"
+draft: true
+faqs:
+  - question: "why does video recorded in safari on an iphone look choppy after transcoding?"
+    answer: "In the takes I checked, Safari on iOS captured every frame evenly but wrote their timestamps on a grid of roughly 21 and 42 millisecond gaps instead of a steady 33. The average still came out at exactly 30 frames per second. A transcoder that converts to a constant frame rate places frames by those timestamps, so it repeats some frames, drops others and blends a few, and the even motion the camera captured turns into visible stutter."
+  - question: "how do you check whether a video has jittered timestamps or genuinely missing frames?"
+    answer: "Scan the packet timestamps with ffprobe and compare two things. First, the share of gaps that sit within a few milliseconds of one over the frame rate: an even recorder scores near 100 percent, the iPhone takes scored under 50. Second, how far any frame sits from its evenly spaced time. Jitter alone moved a frame at most 70 milliseconds in every take I measured, while half a second of truly missing frames moves its neighbours about 260. That second number separates bad stamps from lost frames."
+  - question: "how do you fix video timestamps with ffmpeg without re-encoding?"
+    answer: "Use the setts bitstream filter with stream copy, so ffmpeg rewrites only the timestamps and never decodes a pixel. The expression I used stamps packet N at N divided by the measured frame rate after the first packet and sets each packet's duration to match: setts=ts=STARTPTS+N*1/(fps*TB):duration=1/(fps*TB). It ran in 0.38 seconds on a 97 MB, 161 second take, with picture and sound copied untouched. It is only safe without B-frames, where file order equals display order."
+  - question: "should mediaconvert use duplicate_drop or interpolate for phone video?"
+    answer: "It depends on whether the input timestamps can be trusted. With jittered stamps, every setting is wrong: drop-and-repeat repeats and skips frames, and interpolation blends neighbours into ghosted frames. Once the take was restamped evenly at 30 frames per second, DUPLICATE_DROP passed every frame straight through on a dev job, with nothing repeated and nothing blended, while INTERPOLATE still blended four frames. So the setting follows the restamp: drop-and-repeat for evenly stamped takes, interpolation only for takes that keep their original stamps."
+toc:
+  - { id: "what-the-stutter-actually-was", label: "what the stutter actually was", depth: 2 }
+  - { id: "why-the-first-two-explanations-were-wrong", label: "why the first two explanations were wrong", depth: 2 }
+  - { id: "how-to-tell-bad-stamps-from-missing-frames", label: "how to tell bad stamps from missing frames", depth: 2 }
+  - { id: "how-mediaconvert-turned-bad-stamps-into-stutter", label: "how mediaconvert turned bad stamps into stutter", depth: 2 }
+  - { id: "the-copy-only-restamp", label: "the copy-only restamp", depth: 2 }
+  - { id: "when-a-take-keeps-its-own-stamps", label: "when a take keeps its own stamps", depth: 2 }
+  - { id: "what-i-would-change", label: "what i would change", depth: 2 }
+  - { id: "frequently-asked-questions", label: "frequently asked questions", depth: 2 }
+relatedPosts:
+  - slug: "remotion-jpeg-frames-bt601-bt709-color-shift"
+    title: "jpeg frames shifted the colour of every render"
+    readingTime: 11
+    date: "2026-09-28"
+---
+
+Phone takes recorded in Safari on an iPhone came out of our transcoding step visibly choppy, and the cause was not dropped frames. The camera captured every frame evenly. iOS stamped them on a roughly 48 Hz grid, gaps of about 21 and 42 ms and almost never 33, and AWS MediaConvert placed frames by those stamps. On one reported take it repeated 85 frames, skipped 84 and blended 84. Rewriting the timestamps with a copy-only ffmpeg pass took 0.38 s per take and held on all 47 iPhone takes still stored in production.
+
+The product is a recording tool for advisors: they record on their phone in the browser, the take uploads to S3, and a Lambda hands it to MediaConvert to normalise into a constant 30 fps file the editor can work with. Users kept reporting that phone takes looked jerky. Each previous fix changed a MediaConvert setting, and each time it came back.
+
+## what the stutter actually was
+
+The stutter was bad timestamps on good frames. I pulled the raw uploads for 10 iPhone takes from 5 users, recorded between 25 November and 1 December, and scanned their video packets with ffprobe before MediaConvert ever touched them.
+
+Every one was the raw camera track: 1920x1080 with a -90 rotation, written by Core Media, Constrained Baseline H.264, no B-frames. The frame gaps clustered on two values. About 44 percent were around 21 ms and 54 percent around 42 ms. A steady 33 ms gap barely appeared at all.
+
+Yet the average was exactly 30.00 fps, and over a 161 second take the stamps never drifted more than 70 ms behind or 10 ms ahead of an even grid. So frames were not missing. They were arriving on a 30 fps cadence and being labelled on a coarser clock.
+
+The proof that capture itself was even came from the pixels. I measured motion between consecutive raw frames: 6.5 after a short gap and 6.3 after a long one. If the 42 ms gaps were real, the frame after them would show roughly twice the motion. It showed the same. The camera captured evenly; only the stamps were wrong.
+
+## why the first two explanations were wrong
+
+Both early explanations looked at the wrong layer. My first root cause was that the recorder copied frames through a canvas on the main thread and fell behind. That was wrong: the raw files were the camera track, not a canvas, so the canvas was never in the path. A second read on the team was that the files held the same frames with no duplicates, so the problem had to be downstream. That was half right and still missed it, because nobody had looked at the timestamps those frames carried.
+
+The MediaConvert history showed the same blind spot. Over a few weeks, the job had tried reading the frame rate from the source (which read these takes as 50 fps), then drop-and-repeat conversion, then interpolation. Every one of those settings trusted the input timestamps. When the timestamps are the bug, every setting that believes them reproduces it in a slightly different shape, which is why the stutter kept coming back.
+
+## how to tell bad stamps from missing frames
+
+Two numbers separate jittered stamps from real gaps, and both come from the packet times alone. This is the check that went into the Lambda, as a pure function over presentation times:
+
+```ts
+/** Presentation times in seconds, in any order. Null when too short to judge. */
+export function cadenceOf(ptsSeconds: readonly number[]): Cadence | null {
+  const pts = [...ptsSeconds].sort((a, b) => a - b);
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  if (pts.length < MIN_FRAMES || first === undefined || last === undefined || last <= first) return null;
+  const fps = (pts.length - 1) / (last - first);
+  const expectedGapMs = MS_PER_SECOND / fps;
+  let even = 0;
+  let maxShiftMs = 0;
+  pts.forEach((t, i) => {
+    maxShiftMs = Math.max(maxShiftMs, Math.abs(t - first - i / fps) * MS_PER_SECOND);
+    const previous = pts[i - 1];
+    if (previous !== undefined && Math.abs((t - previous) * MS_PER_SECOND - expectedGapMs) <= EVEN_GAP_TOLERANCE_MS) even += 1;
+  });
+  return { frames: pts.length, fps, evenShare: even / (pts.length - 1), maxShiftMs };
+}
+```
+
+The first number is `evenShare`, the share of gaps within 3 ms of one over the frame rate. The stamps sit on a 1/600 s clock, so 3 ms is two ticks of slack. An even recorder scores near 100 percent. Under 50 percent means the take is jittered.
+
+The second is `maxShiftMs`, the furthest any frame sits from where it would be if spaced evenly between the first and last frame. Across every iPhone take in production, jitter alone moved a frame at most 70 ms. Half a second of truly missing frames moves its neighbours about 260 ms. So the threshold sits at 100 ms: below it, re-spacing gives frames back their true times; above it, frames really are missing and re-spacing would pull sound out of sync.
+
+The rate itself is `(frames - 1) / (last - first)`. Using that, rather than a nominal 30, keeps the first and last frames exactly where they were, so the take's length and its audio alignment do not change.
+
+## how mediaconvert turned bad stamps into stutter
+
+MediaConvert builds a constant frame rate output by asking, for each output slot, which input frame belongs there by time. With stamps alternating between 21 and 42 ms, some slots have two candidate frames and some have none. Drop-and-repeat fills the empty slot with a repeat and throws away the spare. Interpolation blends the two nearest frames instead, which trades a jerk for a ghost.
+
+On the reported take that meant 85 repeated frames, 84 skipped and 84 blended. I measured motion evenness as the coefficient of variation of frame-to-frame motion. It was 0.43 in the raw file and 0.71 in the normalised output. The transcoder took even capture and made it uneven, faithfully following timestamps that lied.
+
+## the copy-only restamp
+
+The fix rewrites the timestamps before MediaConvert sees the file, without touching a single pixel. ffmpeg's `setts` bitstream filter can recompute each packet's timestamp from an expression while the stream is copied, so there is no decode, no encode and no quality loss:
+
+```ts
+/**
+ * Copy-only rewrite: packet N of the video is stamped N ÷ fps after the first, and its duration set to
+ * match (one prod take carried a corrupt duration that broke a plain copy). Safe only without
+ * B-frames, where file order is display order; the scan checks that first.
+ */
+function restampArgs(paths: { readonly input: string; readonly output: string }, fps: number, maxBytes: number): string[] {
+  const frameTicks = `1/(${fps}*TB)`;
+  return [
+    '-v', 'error', '-y', ...LOCAL_INPUT, '-i', paths.input, '-map', '0', '-c', 'copy',
+    '-bsf:v', `setts=ts=STARTPTS+N*${frameTicks}:duration=${frameTicks}`,
+    '-fs', String(maxBytes), paths.output,
+  ];
+}
+```
+
+`N` is the packet index and `TB` the stream's time base, so `N*1/(fps*TB)` is frame N's even time in the stream's own ticks. The `duration` part was not in my first version. Testing against every stored take, one had a corrupt frame duration that broke a plain copy, so each packet now gets its duration set explicitly.
+
+On a 97 MB, 161 second take the rewrite took 0.38 s. I ran it over all 48 phone takes still stored in production: 47 were iPhone takes, every one of them jittered, and on all 47 the restamped file had identical packets with every gap within 1.7 ms of even. The job then reads the restamped copy and uses `DUPLICATE_DROP`. On a dev job with the reported take, every frame passed through exactly once with no blends. `INTERPOLATE` on the same restamped file still blended four, which is why the setting now follows the restamp:
+
+```ts
+Outputs: [phoneOutput(restampedKey !== null ? 'DUPLICATE_DROP' : 'INTERPOLATE')],
+```
+
+In the Lambda, the step downloads the take with parallel ranged GETs, scans the packets, runs ffmpeg, and uploads the copy with a parallel multipart upload. The whole thing runs inside one 30 second budget. The copy is deleted when the job finishes or fails, on cancel, and on an outright refusal from CreateJob.
+
+## when a take keeps its own stamps
+
+Restamping is only correct when the frames really were captured evenly, so most of the code decides when not to do it. A take keeps its original stamps, and any failure falls back to the raw file, when:
+
+1. It has B-frames, because then file order is not display order and stamping packet N at N over fps would scramble frames.
+2. A full scan shows it was even after all. The first check runs on a sample of packets; the full scan has the final say.
+3. Its rate is not within 2 percent of the 30 fps the recorder asks for. A jittered take at 24 fps in low light keeps its stamps and the interpolation it always had.
+4. Any frame would move more than 100 ms, which means frames are truly missing.
+
+The guards earned their place on real takes. One take came from a different recorder with already-even timing and a genuine 164 ms gap. It would have passed the 2 percent rate test on its own, and only the jitter check kept it out. Another had a recorder stall, where the stamps fell 0.4 s behind and then 16 frames were stamped at once. Its capture was still even, so restamping it was the right call, and the 100 ms bound let it through.
+
+## what i would change
+
+I would have looked at the raw packet timestamps on day one. Three MediaConvert settings were tried before anyone checked what the input actually carried, and each one was a reasonable fix for a different bug. A five-minute ffprobe scan of one raw upload would have shown the 21 and 42 ms gaps immediately.
+
+I would also log cadence for every take from the start. The step now writes one log line per take with the outcome, the cadence numbers, the size and the time per phase. That turns "phone takes look choppy" into a query instead of a complaint, and it will show the day a future iOS release changes its clock.
+
+The restamp is merged and running on dev. It still needs one fresh iPhone take through the dev Lambda to confirm `setts` behaves the same in the Lambda's ffmpeg 7.0.2 layer as it did locally, and then the production release.
