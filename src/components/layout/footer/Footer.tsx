@@ -6,7 +6,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Suspense } from "react";
 import { CONTACT_INFO } from "@/data/contact";
-import { FOOTER_PRINTS, PRINTS_SOURCE_URL } from "@/data/prints";
+import { FOOTER_PRINTS, PRINTS_SOURCE_URL, type PrintType } from "@/data/prints";
 import { projects } from "@/data/projects";
 import { useListening } from "@/hooks/useListening";
 import { toListenedWhen } from "@/lib/listened-when";
@@ -186,7 +186,7 @@ const Postscript = () => (
 
 const LINK_HOVER_CLASS = "transition-colors duration-200 hover:text-foreground";
 
-const Colophon = () => (
+const Colophon = ({ coordinates }: { coordinates?: string }) => (
   <div className="mt-16 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 border-t border-foreground/15 pt-5 font-mono text-[11px] tracking-[0.02em] text-foreground/60">
     <span>© {process.env.NEXT_PUBLIC_BUILD_YEAR} abhishek sharma</span>
     <span className="order-3 w-full md:order-none md:w-auto">
@@ -210,7 +210,7 @@ const Colophon = () => (
       </a>
     </span>
     <span>
-      <span className="mr-5">18.52° n, 73.86° e</span>
+      {coordinates && <span className="mr-5">{coordinates}</span>}
       <button
         type="button"
         onClick={scrollToTop}
@@ -226,7 +226,7 @@ const Colophon = () => (
 );
 
 /** The closing of the letter, written on the postcard: sign-off, signature, postmark, colophon. */
-const Closing = () => (
+const Closing = ({ print }: { print: PrintType }) => (
   <>
     <div className="md:w-7/12">
       <Suspense fallback={GENERIC_SIGN_OFF}>
@@ -246,7 +246,7 @@ const Closing = () => (
         <FooterDateline />
       </div>
     </div>
-    <Colophon />
+    <Colophon coordinates={print.coordinates} />
   </>
 );
 
@@ -259,14 +259,10 @@ export const Footer = () => (
     </div>
     <Suspense
       fallback={
-        <Postcard print={FOOTER_PRINTS[0]}>
-          <Closing />
-        </Postcard>
+        <Postcard print={FOOTER_PRINTS[0]}>{(print) => <Closing print={print} />}</Postcard>
       }
     >
-      <PagePostcard>
-        <Closing />
-      </PagePostcard>
+      <PagePostcard>{(print) => <Closing print={print} />}</PagePostcard>
     </Suspense>
   </footer>
 );

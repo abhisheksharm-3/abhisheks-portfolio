@@ -4,8 +4,8 @@
 import Image from "next/image";
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
+import type { PrintType } from "@/data/prints";
 import { FOOTER_PRINTS } from "@/data/prints";
-import type { PhotoType } from "@/lib/types/components";
 
 /** The same page always gets the same print, so it reads as that page's own and never flickers. */
 const printFor = (pathname: string) => {
@@ -19,7 +19,13 @@ const printFor = (pathname: string) => {
  * backing keeps the page's own theme and fades in over the 220px above the card, so the
  * constellation is gone before the print begins and no edge shows where either starts.
  */
-export const Postcard = ({ print, children }: { print: PhotoType; children: ReactNode }) => (
+export const Postcard = ({
+  print,
+  children,
+}: {
+  print: PrintType;
+  children: (print: PrintType) => ReactNode;
+}) => (
   <div className="relative isolate">
     <div
       aria-hidden="true"
@@ -32,12 +38,12 @@ export const Postcard = ({ print, children }: { print: PhotoType; children: Reac
     </div>
     <div className="dark mx-auto max-w-[2000px] px-6 pt-64 pb-7 text-foreground sm:px-8 lg:px-24 2xl:px-40">
       <p className="mb-6 font-mono text-[11px] text-foreground/60">{print.caption}, in halftone</p>
-      {children}
+      {children(print)}
     </div>
   </div>
 );
 
-/** The postcard with this page's own print. */
-export const PagePostcard = ({ children }: { children: ReactNode }) => (
+/** The postcard with this page's own print, handed to the writing so it can name the print's place. */
+export const PagePostcard = ({ children }: { children: (print: PrintType) => ReactNode }) => (
   <Postcard print={printFor(usePathname())}>{children}</Postcard>
 );
